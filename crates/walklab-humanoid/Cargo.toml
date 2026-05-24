@@ -1,0 +1,15 @@
+[package]
+name = "walklab-humanoid"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Walker2D skeleton and environment hooks for WalkLab."
+
+[dependencies]
+walklab-core = { path = "../walklab-core" }
+walklab-physics = { path = "../walklab-physics" }
+
+[lints]
+workspace = true

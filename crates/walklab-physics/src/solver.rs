@@ -169,11 +169,9 @@ pub fn build_solver_manifold(
 /// from the previous frame), then sweeps `iterations` times. Each iteration
 /// solves friction first (clamped to ±μ·λ_n using the *current* λ_n) and then
 /// the normal constraints — Box2D's `b2ContactSolver` order.
-pub fn solve_velocities(
-    manifolds: &mut [ContactSolverManifold],
-    bodies: &mut [Body],
-    iterations: usize,
-) {
+/// Apply warm-start impulses for every contact point once at the start of
+/// the step. Pair with `contact_velocity_pass` per outer iteration.
+pub fn warm_start_contacts(manifolds: &[ContactSolverManifold], bodies: &mut [Body]) {
     for m in manifolds.iter() {
         let tangent = tangent_of(m.normal);
         let (a, b) = get_two_mut(bodies, m.body_a, m.body_b);
@@ -184,19 +182,33 @@ pub fn solve_velocities(
             apply_impulse_at(b, impulse, p.r_b);
         }
     }
-    for _ in 0..iterations {
-        for m in manifolds.iter_mut() {
-            let (a, b) = get_two_mut(bodies, m.body_a, m.body_b);
-            // Friction first — Box2D solves tangent before normal each iter.
-            for i in 0..m.count as usize {
-                solve_friction(m, i, a, b);
-            }
-            match m.count {
-                1 => solve_velocity_solo(m, 0, a, b),
-                2 => solve_velocity_block_2pt(m, a, b),
-                _ => {}
-            }
+}
+
+/// One PGS sweep over all manifolds. Tangent friction before normal block
+/// (Box2D ordering).
+pub fn contact_velocity_pass(manifolds: &mut [ContactSolverManifold], bodies: &mut [Body]) {
+    for m in manifolds.iter_mut() {
+        let (a, b) = get_two_mut(bodies, m.body_a, m.body_b);
+        for i in 0..m.count as usize {
+            solve_friction(m, i, a, b);
         }
+        match m.count {
+            1 => solve_velocity_solo(m, 0, a, b),
+            2 => solve_velocity_block_2pt(m, a, b),
+            _ => {}
+        }
+    }
+}
+
+/// Convenience wrapper for tests and callers that want the all-in-one interface.
+pub fn solve_velocities(
+    manifolds: &mut [ContactSolverManifold],
+    bodies: &mut [Body],
+    iterations: usize,
+) {
+    warm_start_contacts(manifolds, bodies);
+    for _ in 0..iterations {
+        contact_velocity_pass(manifolds, bodies);
     }
 }
 
@@ -341,53 +353,61 @@ fn apply_block_delta(
 /// from each body's current pose every iteration, so rotations and translations
 /// from earlier corrections feed back into later ones. Returns the maximum
 /// remaining penetration across all contact points.
+/// One NGS sweep over all contacts. Recomputes contact world positions each
+/// call so corrections from prior bodies/joints feed back.
+pub fn contact_position_pass(manifolds: &[ContactSolverManifold], bodies: &mut [Body]) -> f32 {
+    let mut max_pen = 0.0f32;
+    for m in manifolds {
+        let (a, b) = get_two_mut(bodies, m.body_a, m.body_b);
+        for i in 0..m.count as usize {
+            let p = &m.points[i];
+            let p_a = a.pos + a.rot.rotate(p.local_a);
+            let p_b = b.pos + b.rot.rotate(p.local_b);
+            let r_a = p_a - a.pos;
+            let r_b = p_b - b.pos;
+            let separation = (p_b - p_a).dot(m.normal);
+            let penetration = -separation;
+            if penetration > max_pen {
+                max_pen = penetration;
+            }
+            if penetration <= PENETRATION_SLOP {
+                continue;
+            }
+            let correction =
+                (POSITION_CORRECTION * (penetration - PENETRATION_SLOP)).min(MAX_LINEAR_CORRECTION);
+            let k_n = a.inv_mass
+                + b.inv_mass
+                + a.inv_inertia * sqr(r_a.cross(m.normal))
+                + b.inv_inertia * sqr(r_b.cross(m.normal));
+            if k_n <= 0.0 {
+                continue;
+            }
+            let lambda = correction / k_n;
+            let impulse = m.normal * lambda;
+            a.pos -= impulse * a.inv_mass;
+            a.rot = a
+                .rot
+                .compose(Rot2::from_angle(-r_a.cross(impulse) * a.inv_inertia));
+            b.pos += impulse * b.inv_mass;
+            b.rot = b
+                .rot
+                .compose(Rot2::from_angle(r_b.cross(impulse) * b.inv_inertia));
+        }
+    }
+    max_pen
+}
+
+/// Convenience wrapper. Returns the max penetration seen in the last pass.
 pub fn solve_positions(
     manifolds: &[ContactSolverManifold],
     bodies: &mut [Body],
     iterations: usize,
 ) -> f32 {
-    let mut max_pen = 0.0f32;
+    let mut last = 0.0;
     for _ in 0..iterations {
-        max_pen = 0.0;
-        for m in manifolds {
-            let (a, b) = get_two_mut(bodies, m.body_a, m.body_b);
-            for i in 0..m.count as usize {
-                let p = &m.points[i];
-                let p_a = a.pos + a.rot.rotate(p.local_a);
-                let p_b = b.pos + b.rot.rotate(p.local_b);
-                let r_a = p_a - a.pos;
-                let r_b = p_b - b.pos;
-                let separation = (p_b - p_a).dot(m.normal);
-                let penetration = -separation;
-                if penetration > max_pen {
-                    max_pen = penetration;
-                }
-                if penetration <= PENETRATION_SLOP {
-                    continue;
-                }
-                let correction = (POSITION_CORRECTION * (penetration - PENETRATION_SLOP))
-                    .min(MAX_LINEAR_CORRECTION);
-                let k_n = a.inv_mass
-                    + b.inv_mass
-                    + a.inv_inertia * sqr(r_a.cross(m.normal))
-                    + b.inv_inertia * sqr(r_b.cross(m.normal));
-                if k_n <= 0.0 {
-                    continue;
-                }
-                let lambda = correction / k_n;
-                let impulse = m.normal * lambda;
-                a.pos -= impulse * a.inv_mass;
-                a.rot = a
-                    .rot
-                    .compose(Rot2::from_angle(-r_a.cross(impulse) * a.inv_inertia));
-                b.pos += impulse * b.inv_mass;
-                b.rot = b
-                    .rot
-                    .compose(Rot2::from_angle(r_b.cross(impulse) * b.inv_inertia));
-            }
-        }
+        last = contact_position_pass(manifolds, bodies);
     }
-    max_pen
+    last
 }
 
 #[inline]

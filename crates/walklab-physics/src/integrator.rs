@@ -11,6 +11,12 @@ pub fn integrate_velocity(body: &mut Body, dt: f32, gravity: Vec2) {
         return;
     }
     body.vel += gravity * dt;
+    if body.linear_damping > 0.0 {
+        body.vel /= 1.0 + body.linear_damping * dt;
+    }
+    if body.angular_damping > 0.0 {
+        body.ang_vel /= 1.0 + body.angular_damping * dt;
+    }
 }
 
 /// Position half. Run AFTER the velocity contact solver so positions advance

@@ -8,7 +8,10 @@ use crate::shape::Shape;
 /// Sutherland-Hodgman clip of the incident edge against the reference edge's
 /// two side planes. Returns up to 2 contact points; `normal` points from A to B.
 pub fn box_box(a: &Body, b: &Body) -> Option<ContactManifold> {
-    let (Shape::Box { half_extents: ha }, Shape::Box { half_extents: hb }) = (a.shape, b.shape);
+    let (Shape::Box { half_extents: ha }, Shape::Box { half_extents: hb }) = (a.shape, b.shape)
+    else {
+        return None;
+    };
 
     let a_axes = [
         a.rot.rotate(Vec2::new(1.0, 0.0)),

@@ -18,6 +18,9 @@ pub struct Body {
     pub inv_mass: f32,
     pub inv_inertia: f32,
     pub friction: f32,
+    /// Per-step velocity decay: `v ← v / (1 + linear_damping · dt)`.
+    pub linear_damping: f32,
+    pub angular_damping: f32,
     pub shape: Shape,
 }
 
@@ -33,6 +36,8 @@ impl Body {
             inv_mass: 1.0 / mass,
             inv_inertia: 1.0 / inertia,
             friction: DEFAULT_FRICTION,
+            linear_damping: 0.0,
+            angular_damping: 0.0,
             shape,
         }
     }
@@ -46,6 +51,8 @@ impl Body {
             inv_mass: 0.0,
             inv_inertia: 0.0,
             friction: DEFAULT_FRICTION,
+            linear_damping: 0.0,
+            angular_damping: 0.0,
             shape,
         }
     }
@@ -53,6 +60,13 @@ impl Body {
     pub fn with_friction(mut self, friction: f32) -> Self {
         assert!(friction >= 0.0, "friction must be ≥ 0");
         self.friction = friction;
+        self
+    }
+
+    pub fn with_damping(mut self, linear: f32, angular: f32) -> Self {
+        assert!(linear >= 0.0 && angular >= 0.0, "damping must be ≥ 0");
+        self.linear_damping = linear;
+        self.angular_damping = angular;
         self
     }
 
@@ -74,12 +88,16 @@ impl Body {
     pub fn aabb(&self) -> Aabb {
         match self.shape {
             Shape::Box { half_extents } => Aabb::from_body(self, half_extents),
+            Shape::Capsule {
+                half_length,
+                radius,
+            } => Aabb::from_capsule(self, half_length, radius),
         }
     }
 
-    /// Four world-space corners of a Box shape in CCW order starting at the
-    /// local `(-hx, -hy)`. SAT clipping consumes them in this order.
-    pub fn vertices_world(&self) -> [Vec2; 4] {
+    /// Four world-space corners in CCW order from local `(-hx,-hy)`. SAT
+    /// clipping consumes them in this order. Capsules return `None`.
+    pub fn vertices_world(&self) -> Option<[Vec2; 4]> {
         match self.shape {
             Shape::Box { half_extents } => {
                 let hx = half_extents.x;
@@ -90,13 +108,26 @@ impl Body {
                     Vec2::new(hx, hy),
                     Vec2::new(-hx, hy),
                 ];
-                [
+                Some([
                     self.pos + self.rot.rotate(local[0]),
                     self.pos + self.rot.rotate(local[1]),
                     self.pos + self.rot.rotate(local[2]),
                     self.pos + self.rot.rotate(local[3]),
-                ]
+                ])
             }
+            Shape::Capsule { .. } => None,
+        }
+    }
+
+    /// World-space endpoints of a capsule's axis (the two segment ends, not
+    /// the rounded extremes). Returns `None` for non-capsule shapes.
+    pub fn capsule_endpoints(&self) -> Option<(Vec2, Vec2)> {
+        match self.shape {
+            Shape::Capsule { half_length, .. } => {
+                let axis = self.rot.rotate(Vec2::new(0.0, half_length));
+                Some((self.pos - axis, self.pos + axis))
+            }
+            Shape::Box { .. } => None,
         }
     }
 }
@@ -178,7 +209,7 @@ mod tests {
             half_extents: Vec2::new(1.0, 0.5),
         };
         let b = Body::new_dynamic(1.0, 1.0, Vec2::new(10.0, 20.0), shape);
-        let v = b.vertices_world();
+        let v = b.vertices_world().unwrap();
         assert_eq!(v[0], Vec2::new(9.0, 19.5));
         assert_eq!(v[1], Vec2::new(11.0, 19.5));
         assert_eq!(v[2], Vec2::new(11.0, 20.5));
@@ -192,12 +223,62 @@ mod tests {
         };
         let mut b = Body::new_dynamic(1.0, 1.0, Vec2::zero(), shape);
         b.rot = walklab_core::Rot2::from_angle(std::f32::consts::FRAC_PI_2);
-        let v = b.vertices_world();
-        // local (-1,-0.5) under +90° → (0.5,-1.0), etc.
+        let v = b.vertices_world().unwrap();
         let approx = |a: Vec2, b: Vec2| (a.x - b.x).abs() < 1e-6 && (a.y - b.y).abs() < 1e-6;
         assert!(approx(v[0], Vec2::new(0.5, -1.0)));
         assert!(approx(v[1], Vec2::new(0.5, 1.0)));
         assert!(approx(v[2], Vec2::new(-0.5, 1.0)));
         assert!(approx(v[3], Vec2::new(-0.5, -1.0)));
+    }
+
+    #[test]
+    fn vertices_world_none_for_capsule() {
+        let b = Body::new_dynamic(
+            1.0,
+            1.0,
+            Vec2::zero(),
+            Shape::Capsule {
+                half_length: 0.5,
+                radius: 0.1,
+            },
+        );
+        assert!(b.vertices_world().is_none());
+    }
+
+    #[test]
+    fn capsule_endpoints_world_align_with_axis() {
+        let mut b = Body::new_dynamic(
+            1.0,
+            1.0,
+            Vec2::new(1.0, 2.0),
+            Shape::Capsule {
+                half_length: 0.5,
+                radius: 0.1,
+            },
+        );
+        let (p1, p2) = b.capsule_endpoints().unwrap();
+        assert_eq!(p1, Vec2::new(1.0, 1.5));
+        assert_eq!(p2, Vec2::new(1.0, 2.5));
+        b.rot = walklab_core::Rot2::from_angle(std::f32::consts::FRAC_PI_2);
+        let (p1, p2) = b.capsule_endpoints().unwrap();
+        let approx = |a: Vec2, b: Vec2| (a.x - b.x).abs() < 1e-6 && (a.y - b.y).abs() < 1e-6;
+        assert!(approx(p1, Vec2::new(1.5, 2.0)));
+        assert!(approx(p2, Vec2::new(0.5, 2.0)));
+    }
+
+    #[test]
+    fn aabb_dispatches_to_capsule_shape() {
+        let b = Body::new_dynamic(
+            1.0,
+            1.0,
+            Vec2::zero(),
+            Shape::Capsule {
+                half_length: 1.0,
+                radius: 0.25,
+            },
+        );
+        let a = b.aabb();
+        assert_eq!(a.min, Vec2::new(-0.25, -1.25));
+        assert_eq!(a.max, Vec2::new(0.25, 1.25));
     }
 }

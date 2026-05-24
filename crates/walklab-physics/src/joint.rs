@@ -180,16 +180,9 @@ pub fn build_joint_solver(joint: &RevoluteJoint, bodies: &[Body]) -> RevoluteJoi
     }
 }
 
-/// Velocity-level joint solver pass. Warm-starts each joint with its
-/// accumulated `lambda` (and `lambda_limit` when the limit is active), then
-/// runs PGS for `iterations` sweeps. The anchor block is equality so it
-/// converges in a handful of iterations; the limit row is a 1D inequality
-/// with the standard clamp.
-pub fn solve_joint_velocities(
-    joints: &mut [RevoluteJointSolver],
-    bodies: &mut [Body],
-    iterations: usize,
-) {
+/// Apply warm-start impulses for every joint once at the start of the step.
+/// Pair with `joint_velocity_pass` per outer iteration.
+pub fn warm_start_joints(joints: &mut [RevoluteJointSolver], bodies: &mut [Body]) {
     for j in joints.iter() {
         let (a, b) = get_two_mut(bodies, j.body_a, j.body_b);
         apply_impulse_at(a, -j.lambda, j.r_a);
@@ -199,34 +192,46 @@ pub fn solve_joint_velocities(
             b.ang_vel += j.lambda_limit * b.inv_inertia;
         }
     }
-    for _ in 0..iterations {
-        for j in joints.iter_mut() {
-            let (a, b) = get_two_mut(bodies, j.body_a, j.body_b);
-            // Limit row first, then the linear anchor block. Box2D does the
-            // same ordering — limits operate purely on ω so the anchor block
-            // sees the post-limit angular velocity.
-            if j.limit_state != LimitState::Inactive {
-                let omega_rel = b.ang_vel - a.ang_vel;
-                let delta = -omega_rel * j.eff_mass_angular;
-                let new_lambda = match j.limit_state {
-                    LimitState::AtLower => (j.lambda_limit + delta).max(0.0),
-                    LimitState::AtUpper => (j.lambda_limit + delta).min(0.0),
-                    LimitState::Inactive => unreachable!(),
-                };
-                let applied = new_lambda - j.lambda_limit;
-                j.lambda_limit = new_lambda;
-                a.ang_vel -= applied * a.inv_inertia;
-                b.ang_vel += applied * b.inv_inertia;
-            }
+}
 
-            let v_a = velocity_at(a, j.r_a);
-            let v_b = velocity_at(b, j.r_b);
-            let c_dot = v_b - v_a;
-            let delta = mul_mat2(&j.k_inv, -c_dot);
-            j.lambda += delta;
-            apply_impulse_at(a, -delta, j.r_a);
-            apply_impulse_at(b, delta, j.r_b);
+/// One PGS sweep over all joints. Limit row first (Box2D ordering), then the
+/// anchor block.
+pub fn joint_velocity_pass(joints: &mut [RevoluteJointSolver], bodies: &mut [Body]) {
+    for j in joints.iter_mut() {
+        let (a, b) = get_two_mut(bodies, j.body_a, j.body_b);
+        if j.limit_state != LimitState::Inactive {
+            let omega_rel = b.ang_vel - a.ang_vel;
+            let delta = -omega_rel * j.eff_mass_angular;
+            let new_lambda = match j.limit_state {
+                LimitState::AtLower => (j.lambda_limit + delta).max(0.0),
+                LimitState::AtUpper => (j.lambda_limit + delta).min(0.0),
+                LimitState::Inactive => unreachable!(),
+            };
+            let applied = new_lambda - j.lambda_limit;
+            j.lambda_limit = new_lambda;
+            a.ang_vel -= applied * a.inv_inertia;
+            b.ang_vel += applied * b.inv_inertia;
         }
+        let v_a = velocity_at(a, j.r_a);
+        let v_b = velocity_at(b, j.r_b);
+        let c_dot = v_b - v_a;
+        let delta = mul_mat2(&j.k_inv, -c_dot);
+        j.lambda += delta;
+        apply_impulse_at(a, -delta, j.r_a);
+        apply_impulse_at(b, delta, j.r_b);
+    }
+}
+
+/// Convenience wrapper retained for tests and callers that want the old
+/// "all-iters inside one call" interface.
+pub fn solve_joint_velocities(
+    joints: &mut [RevoluteJointSolver],
+    bodies: &mut [Body],
+    iterations: usize,
+) {
+    warm_start_joints(joints, bodies);
+    for _ in 0..iterations {
+        joint_velocity_pass(joints, bodies);
     }
 }
 
@@ -234,78 +239,77 @@ pub fn solve_joint_velocities(
 /// matrix each iteration so rotations and translations from earlier corrections
 /// feed back. Returns the maximum anchor drift across all joints — the gate
 /// metric for M3. Limit violations are corrected as a separate angular row.
+/// One NGS sweep over all joints. Limit row first (clamped to MAX_ANGULAR_CORRECTION),
+/// then the linear anchor block (no clamp — equality constraint).
+pub fn joint_position_pass(joints: &[RevoluteJoint], bodies: &mut [Body]) -> f32 {
+    let mut max_drift = 0.0f32;
+    for j in joints {
+        let (a, b) = get_two_mut(bodies, j.body_a, j.body_b);
+        if let Some(lim) = j.limit {
+            let angle = b.rot.angle() - a.rot.angle() - j.reference_angle;
+            let raw_correction = if angle < lim.lower {
+                lim.lower - angle
+            } else if angle > lim.upper {
+                lim.upper - angle
+            } else {
+                0.0
+            };
+            if raw_correction != 0.0 {
+                let inv_i_sum = a.inv_inertia + b.inv_inertia;
+                if inv_i_sum > 0.0 {
+                    let correction = (POSITION_CORRECTION * raw_correction)
+                        .clamp(-MAX_ANGULAR_CORRECTION, MAX_ANGULAR_CORRECTION);
+                    let p_ang = correction / inv_i_sum;
+                    a.rot = a.rot.compose(Rot2::from_angle(-p_ang * a.inv_inertia));
+                    b.rot = b.rot.compose(Rot2::from_angle(p_ang * b.inv_inertia));
+                }
+            }
+        }
+        let r_a = a.rot.rotate(j.local_anchor_a);
+        let r_b = b.rot.rotate(j.local_anchor_b);
+        let anchor_a = a.pos + r_a;
+        let anchor_b = b.pos + r_b;
+        let c = anchor_b - anchor_a;
+        let drift = c.length();
+        if drift > max_drift {
+            max_drift = drift;
+        }
+        let inv_m_sum = a.inv_mass + b.inv_mass;
+        let k_xx = inv_m_sum + a.inv_inertia * r_a.y * r_a.y + b.inv_inertia * r_b.y * r_b.y;
+        let k_yy = inv_m_sum + a.inv_inertia * r_a.x * r_a.x + b.inv_inertia * r_b.x * r_b.x;
+        let k_xy = -a.inv_inertia * r_a.x * r_a.y - b.inv_inertia * r_b.x * r_b.y;
+        let det = k_xx * k_yy - k_xy * k_xy;
+        if det <= 0.0 {
+            continue;
+        }
+        let inv_det = 1.0 / det;
+        let p = Vec2::new(
+            -(k_yy * c.x - k_xy * c.y) * inv_det,
+            -(-k_xy * c.x + k_xx * c.y) * inv_det,
+        );
+        a.pos -= p * a.inv_mass;
+        a.rot = a
+            .rot
+            .compose(Rot2::from_angle(-r_a.cross(p) * a.inv_inertia));
+        b.pos += p * b.inv_mass;
+        b.rot = b
+            .rot
+            .compose(Rot2::from_angle(r_b.cross(p) * b.inv_inertia));
+    }
+    max_drift
+}
+
+/// Convenience wrapper — returns the max drift across all iterations' final pass.
 pub fn solve_joint_positions(
     joints: &[RevoluteJoint],
     bodies: &mut [Body],
     iterations: usize,
 ) -> f32 {
-    let mut max_drift = 0.0f32;
+    let mut last = 0.0;
     for _ in 0..iterations {
-        max_drift = 0.0;
-        for j in joints {
-            let (a, b) = get_two_mut(bodies, j.body_a, j.body_b);
-
-            // Angular limit correction (one-shot per iteration, clamped to
-            // MAX_ANGULAR_CORRECTION). Same formula on both sides — sign of
-            // `correction` carries the direction.
-            if let Some(lim) = j.limit {
-                let angle = b.rot.angle() - a.rot.angle() - j.reference_angle;
-                let raw_correction = if angle < lim.lower {
-                    lim.lower - angle
-                } else if angle > lim.upper {
-                    lim.upper - angle
-                } else {
-                    0.0
-                };
-                if raw_correction != 0.0 {
-                    let inv_i_sum = a.inv_inertia + b.inv_inertia;
-                    if inv_i_sum > 0.0 {
-                        let correction = (POSITION_CORRECTION * raw_correction)
-                            .clamp(-MAX_ANGULAR_CORRECTION, MAX_ANGULAR_CORRECTION);
-                        let p_ang = correction / inv_i_sum;
-                        a.rot = a.rot.compose(Rot2::from_angle(-p_ang * a.inv_inertia));
-                        b.rot = b.rot.compose(Rot2::from_angle(p_ang * b.inv_inertia));
-                    }
-                }
-            }
-
-            // Linear anchor coincidence — recompute r_* after the angular
-            // correction so the linear pass sees the post-rotation anchors.
-            let r_a = a.rot.rotate(j.local_anchor_a);
-            let r_b = b.rot.rotate(j.local_anchor_b);
-            let anchor_a = a.pos + r_a;
-            let anchor_b = b.pos + r_b;
-            let c = anchor_b - anchor_a;
-            let drift = c.length();
-            if drift > max_drift {
-                max_drift = drift;
-            }
-            let inv_m_sum = a.inv_mass + b.inv_mass;
-            let k_xx = inv_m_sum + a.inv_inertia * r_a.y * r_a.y + b.inv_inertia * r_b.y * r_b.y;
-            let k_yy = inv_m_sum + a.inv_inertia * r_a.x * r_a.x + b.inv_inertia * r_b.x * r_b.x;
-            let k_xy = -a.inv_inertia * r_a.x * r_a.y - b.inv_inertia * r_b.x * r_b.y;
-            let det = k_xx * k_yy - k_xy * k_xy;
-            if det <= 0.0 {
-                continue;
-            }
-            let inv_det = 1.0 / det;
-            let p = Vec2::new(
-                -(k_yy * c.x - k_xy * c.y) * inv_det,
-                -(-k_xy * c.x + k_xx * c.y) * inv_det,
-            );
-            // Direct positional correction for the linear constraint (no
-            // MAX_LINEAR_CORRECTION cap — equality, capping leaves drift).
-            a.pos -= p * a.inv_mass;
-            a.rot = a
-                .rot
-                .compose(Rot2::from_angle(-r_a.cross(p) * a.inv_inertia));
-            b.pos += p * b.inv_mass;
-            b.rot = b
-                .rot
-                .compose(Rot2::from_angle(r_b.cross(p) * b.inv_inertia));
-        }
+        last = joint_position_pass(joints, bodies);
     }
-    max_drift
+    last
 }
 
 /// Write the per-step accumulated lambdas back to the joint so the next

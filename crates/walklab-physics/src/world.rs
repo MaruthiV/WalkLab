@@ -6,12 +6,12 @@ use crate::body::Body;
 use crate::broad_phase;
 use crate::contact_box_box;
 use crate::contact_cache::{CachedImpulse, ContactCache, ContactKey};
+use crate::contact_capsule_box;
+use crate::contact_capsule_capsule;
 use crate::integrator::{integrate_position, integrate_velocity};
-use crate::joint::{
-    build_joint_solver, solve_joint_positions, solve_joint_velocities, writeback_joint_lambdas,
-    RevoluteJoint,
-};
-use crate::solver::{build_solver_manifold, solve_positions, solve_velocities};
+use crate::joint::{self, build_joint_solver, writeback_joint_lambdas, RevoluteJoint};
+use crate::shape::Shape;
+use crate::solver::{self, build_solver_manifold};
 
 pub type BodyId = u32;
 pub type JointId = u32;
@@ -84,27 +84,29 @@ impl World {
         let mut manifolds = Vec::with_capacity(pairs.len());
         let mut keys: Vec<[Option<ContactKey>; 2]> = Vec::with_capacity(pairs.len());
 
-        for (i, j) in pairs {
-            let canonical = if i < j { (i, j) } else { (j, i) };
+        for (i_raw, j_raw) in pairs {
+            let canonical = if i_raw < j_raw {
+                (i_raw, j_raw)
+            } else {
+                (j_raw, i_raw)
+            };
             if joint_pairs.contains(&canonical) {
                 continue;
             }
-            let Some(raw) =
-                contact_box_box::box_box(&self.bodies[i as usize], &self.bodies[j as usize])
-            else {
+            let Some((a_id, b_id, raw)) = dispatch_narrow(&self.bodies, i_raw, j_raw) else {
                 continue;
             };
             let mut warm = [CachedImpulse::ZERO; 2];
             let mut row_keys: [Option<ContactKey>; 2] = [None, None];
             for (k, point) in raw.points().iter().enumerate() {
-                let key = ContactKey::new(i, j, point.feature_pair);
+                let key = ContactKey::new(a_id, b_id, point.feature_pair);
                 warm[k] = self.contact_cache.lookup(&key);
                 row_keys[k] = Some(key);
             }
             manifolds.push(build_solver_manifold(
                 &self.bodies,
-                i,
-                j,
+                a_id,
+                b_id,
                 &raw,
                 self.restitution,
                 warm,
@@ -118,24 +120,26 @@ impl World {
             .map(|j| build_joint_solver(j, &self.bodies))
             .collect();
 
-        // Joints first then contacts each iteration would interleave nicely,
-        // but `solve_*_velocities` each loop internally over iterations. For
-        // M3 we keep them as two sequential N-iter passes — contacts and
-        // joints in a pendulum don't share constraint rows, so the coupling
-        // is weak. Revisit when humanoid lands at M4.
-        solve_joint_velocities(
-            &mut joint_solvers,
-            &mut self.bodies,
-            self.velocity_iterations,
-        );
-        solve_velocities(&mut manifolds, &mut self.bodies, self.velocity_iterations);
+        // Box2D pattern: warm-start once, then interleave joint + contact
+        // constraint solves per outer iteration. Solving each in its own
+        // N-iter inner loop (as we did through M3) leaks residual velocity
+        // across the joint-contact boundary — the symptom flagged in
+        // HANDOFF.md M3 Open Q#6 and surfaced by the Walker2D ragdoll.
+        joint::warm_start_joints(&mut joint_solvers, &mut self.bodies);
+        solver::warm_start_contacts(&manifolds, &mut self.bodies);
+        for _ in 0..self.velocity_iterations {
+            joint::joint_velocity_pass(&mut joint_solvers, &mut self.bodies);
+            solver::contact_velocity_pass(&mut manifolds, &mut self.bodies);
+        }
 
         for body in &mut self.bodies {
             integrate_position(body, dt);
         }
 
-        solve_joint_positions(&self.joints, &mut self.bodies, self.position_iterations);
-        solve_positions(&manifolds, &mut self.bodies, self.position_iterations);
+        for _ in 0..self.position_iterations {
+            joint::joint_position_pass(&self.joints, &mut self.bodies);
+            solver::contact_position_pass(&manifolds, &mut self.bodies);
+        }
 
         writeback_joint_lambdas(&mut self.joints, &joint_solvers);
 
@@ -154,6 +158,30 @@ impl World {
             }
         }
         self.contact_cache.replace(next_cache);
+    }
+}
+
+/// Pair → manifold dispatch. Returns the (A, B) ids the manifold was generated
+/// for; the order may swap from `(i, j)` so the narrow-phase routine sees its
+/// expected argument order (e.g. capsule first for capsule-box).
+fn dispatch_narrow(
+    bodies: &[Body],
+    i: BodyId,
+    j: BodyId,
+) -> Option<(BodyId, BodyId, crate::contact::ContactManifold)> {
+    let a = &bodies[i as usize];
+    let b = &bodies[j as usize];
+    match (a.shape, b.shape) {
+        (Shape::Box { .. }, Shape::Box { .. }) => contact_box_box::box_box(a, b).map(|m| (i, j, m)),
+        (Shape::Capsule { .. }, Shape::Box { .. }) => {
+            contact_capsule_box::capsule_box(a, b).map(|m| (i, j, m))
+        }
+        (Shape::Box { .. }, Shape::Capsule { .. }) => {
+            contact_capsule_box::capsule_box(b, a).map(|m| (j, i, m))
+        }
+        (Shape::Capsule { .. }, Shape::Capsule { .. }) => {
+            contact_capsule_capsule::capsule_capsule(a, b).map(|m| (i, j, m))
+        }
     }
 }
 
@@ -306,6 +334,40 @@ mod tests {
         let b = &w.bodies[1];
         assert!(b.pos.x > 2.5, "x = {} after 2 s on 35° slope", b.pos.x);
         assert!(b.vel.x > 2.5, "vel.x = {}", b.vel.x);
+    }
+
+    #[test]
+    fn horizontal_capsule_settles_on_ground() {
+        // Capsule axis horizontal, dropped from above a wide ground box.
+        // Should rest within 1 s, no NaN, and final |v| < 0.05.
+        let mut w = World::new(Vec2::new(0.0, -9.81));
+        w.add_body(Body::new_static(
+            Vec2::new(0.0, -0.5),
+            Shape::Box {
+                half_extents: Vec2::new(10.0, 0.5),
+            },
+        ));
+        let r = 0.05;
+        let hl = 0.2;
+        let i_com = crate::capsule_inertia(1.0, hl, r);
+        let mut c = Body::new_dynamic(
+            1.0,
+            i_com,
+            Vec2::new(0.0, 0.5),
+            Shape::Capsule {
+                half_length: hl,
+                radius: r,
+            },
+        );
+        c.rot = Rot2::from_angle(std::f32::consts::FRAC_PI_2);
+        w.add_body(c);
+        for _ in 0..400 {
+            w.step(1.0 / 200.0);
+        }
+        let b = &w.bodies[1];
+        assert!(b.pos.x.is_finite() && b.pos.y.is_finite());
+        assert!(b.vel.length() < 0.05, "|v| = {}", b.vel.length());
+        assert!(b.pos.y > -0.5 && b.pos.y < 0.5, "y = {}", b.pos.y);
     }
 
     #[test]

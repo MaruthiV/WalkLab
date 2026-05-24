@@ -13,9 +13,8 @@ impl Aabb {
         Self { min, max }
     }
 
-    /// AABB of an oriented box centered on `body.pos` with `half_extents` in the
-    /// body's local frame. Uses `|cos|·hx + |sin|·hy` instead of min/max over
-    /// the four rotated corners — same result, half the work.
+    /// `|cos|·hx + |sin|·hy` per axis — same result as min/maxing over the
+    /// four rotated corners, half the work.
     pub fn from_body(body: &Body, half_extents: Vec2) -> Self {
         let c = body.rot.cos.abs();
         let s = body.rot.sin.abs();
@@ -24,6 +23,21 @@ impl Aabb {
         Self {
             min: Vec2::new(body.pos.x - hx, body.pos.y - hy),
             max: Vec2::new(body.pos.x + hx, body.pos.y + hy),
+        }
+    }
+
+    /// Capsule AABB: swept disk over the two axis endpoints, expanded by `radius`.
+    pub fn from_capsule(body: &Body, half_length: f32, radius: f32) -> Self {
+        let axis = body.rot.rotate(Vec2::new(0.0, half_length));
+        let p1 = body.pos + axis;
+        let p2 = body.pos - axis;
+        let min_x = p1.x.min(p2.x) - radius;
+        let max_x = p1.x.max(p2.x) + radius;
+        let min_y = p1.y.min(p2.y) - radius;
+        let max_y = p1.y.max(p2.y) + radius;
+        Self {
+            min: Vec2::new(min_x, min_y),
+            max: Vec2::new(max_x, max_y),
         }
     }
 

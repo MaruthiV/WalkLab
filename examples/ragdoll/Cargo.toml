@@ -1,0 +1,17 @@
+[package]
+name = "ragdoll"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "M4 example: Walker2D ragdoll dropped from 1.5 m, settles within 3 s."
+
+[dependencies]
+walklab-core = { path = "../../crates/walklab-core" }
+walklab-humanoid = { path = "../../crates/walklab-humanoid" }
+walklab-physics = { path = "../../crates/walklab-physics" }
+
+[lints]
+workspace = true
