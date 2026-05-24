@@ -7,7 +7,7 @@ use crate::broad_phase;
 use crate::contact_box_box;
 use crate::contact_cache::{ContactCache, ContactKey};
 use crate::integrator::{integrate_position, integrate_velocity};
-use crate::solver::{build_normal_contact, solve_positions, solve_velocities, Contact};
+use crate::solver::{build_solver_manifold, solve_positions, solve_velocities};
 
 pub type BodyId = u32;
 
@@ -41,8 +41,8 @@ impl World {
     /// Full physics tick:
     /// 1. apply gravity to velocity
     /// 2. broad + narrow phase ⇒ manifolds
-    /// 3. build contact rows (warm-start from cache)
-    /// 4. PGS velocity solve
+    /// 3. build solver manifolds (warm-start from cache, 2-point block solve ready)
+    /// 4. PGS velocity solve (block solve for 2-point manifolds)
     /// 5. integrate position with the corrected velocity
     /// 6. NGS position solve
     /// 7. write back accumulated impulses to the cache
@@ -53,43 +53,50 @@ impl World {
 
         let pairs = broad_phase::brute_force(&self.bodies);
 
-        let mut contacts: Vec<Contact> = Vec::new();
-        let mut keys: Vec<ContactKey> = Vec::new();
+        let mut manifolds = Vec::with_capacity(pairs.len());
+        // Parallel arrays to manifolds: keys[m][i] is the cache key for
+        // manifolds[m].points[i]. Sentinel `FeaturePair(0)` is replaced.
+        let mut keys: Vec<[Option<ContactKey>; 2]> = Vec::with_capacity(pairs.len());
+
         for (i, j) in pairs {
-            let Some(manifold) =
+            let Some(raw) =
                 contact_box_box::box_box(&self.bodies[i as usize], &self.bodies[j as usize])
             else {
                 continue;
             };
-            for point in manifold.points() {
+            let mut warm = [0.0f32; 2];
+            let mut row_keys: [Option<ContactKey>; 2] = [None, None];
+            for (k, point) in raw.points().iter().enumerate() {
                 let key = ContactKey::new(i, j, point.feature_pair);
-                let warm_lambda = self.contact_cache.lookup(&key);
-                let mut warm_point = *point;
-                warm_point.lambda_n = warm_lambda;
-                let contact = build_normal_contact(
-                    &self.bodies,
-                    i,
-                    j,
-                    manifold.normal,
-                    &warm_point,
-                    self.restitution,
-                );
-                contacts.push(contact);
-                keys.push(key);
+                warm[k] = self.contact_cache.lookup(&key);
+                row_keys[k] = Some(key);
             }
+            manifolds.push(build_solver_manifold(
+                &self.bodies,
+                i,
+                j,
+                &raw,
+                self.restitution,
+                warm,
+            ));
+            keys.push(row_keys);
         }
 
-        solve_velocities(&mut contacts, &mut self.bodies, self.velocity_iterations);
+        solve_velocities(&mut manifolds, &mut self.bodies, self.velocity_iterations);
 
         for body in &mut self.bodies {
             integrate_position(body, dt);
         }
 
-        solve_positions(&contacts, &mut self.bodies, self.position_iterations);
+        solve_positions(&manifolds, &mut self.bodies, self.position_iterations);
 
-        let mut next_cache = HashMap::with_capacity(contacts.len());
-        for (c, key) in contacts.into_iter().zip(keys) {
-            next_cache.insert(key, c.lambda);
+        let mut next_cache = HashMap::with_capacity(manifolds.len() * 2);
+        for (m, row_keys) in manifolds.iter().zip(keys.iter()) {
+            for (i, key_slot) in row_keys.iter().enumerate().take(m.count as usize) {
+                if let Some(k) = key_slot {
+                    next_cache.insert(*k, m.points[i].lambda);
+                }
+            }
         }
         self.contact_cache.replace(next_cache);
     }
@@ -118,9 +125,6 @@ mod tests {
 
     #[test]
     fn free_fall_of_widely_spaced_bodies() {
-        // Bodies 5m apart horizontally so the broad phase never pairs them —
-        // pure gravity test in the new pipeline. mean_y must still drop below
-        // -50 after 5 s like in the old single-body integrator path.
         let mut w = World::new(Vec2::new(0.0, -9.81));
         for i in 0..20 {
             w.add_body(Body::new_dynamic(
@@ -147,9 +151,6 @@ mod tests {
 
     #[test]
     fn box_resting_on_ground_does_not_sink() {
-        // Single box dropped half a meter onto a static ground; after a few
-        // hundred steps it should be settled near rest with depth ≤ slop and
-        // |vel| close to zero.
         let mut w = World::new(Vec2::new(0.0, -9.81));
         w.add_body(Body::new_static(
             Vec2::new(0.0, -0.5),
@@ -168,8 +169,55 @@ mod tests {
         }
         let box_body = &w.bodies[1];
         assert!(box_body.vel.length() < 0.05, "vel = {:?}", box_body.vel);
-        // Bottom of box should rest near top of ground (y=0).
         let bottom_y = box_body.pos.y - 0.5;
         assert!(bottom_y.abs() < 0.05, "bottom_y = {}", bottom_y);
+    }
+
+    #[test]
+    fn ten_box_stack_settles_below_hard_gate() {
+        // M2 hard gate: 10-box stack stable for 60 s with max |v| < 0.01.
+        // Default 8 vel + 3 pos iters; the block solver is what makes this
+        // achievable. See solver::solve_velocity_block_2pt.
+        let mut w = World::new(Vec2::new(0.0, -9.81));
+        w.add_body(Body::new_static(
+            Vec2::new(0.0, -0.5),
+            Shape::Box {
+                half_extents: Vec2::new(50.0, 0.5),
+            },
+        ));
+        let half = 0.5;
+        let inertia = 1.0 * (4.0 * half * half + 4.0 * half * half) / 12.0; // m·(w²+h²)/12
+        for i in 0..10 {
+            w.add_body(Body::new_dynamic(
+                1.0,
+                inertia,
+                Vec2::new(0.0, half + (i as f32) * (2.0 * half)),
+                Shape::Box {
+                    half_extents: Vec2::splat(half),
+                },
+            ));
+        }
+        let dt = 1.0 / 200.0;
+        let steps = (60.0 / dt) as usize;
+        let window_steps = (1.0 / dt) as usize;
+        let mut last_window_max = 0.0f32;
+        for step in 0..steps {
+            w.step(dt);
+            if step + window_steps >= steps {
+                let max_v = w
+                    .bodies
+                    .iter()
+                    .filter(|b| !b.is_static())
+                    .map(|b| b.vel.length())
+                    .fold(0.0f32, f32::max);
+                if max_v > last_window_max {
+                    last_window_max = max_v;
+                }
+            }
+        }
+        assert!(
+            last_window_max < 0.01,
+            "10-box stack max |v| over last 1 s = {last_window_max} (gate is 0.01)"
+        );
     }
 }
