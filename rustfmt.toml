@@ -1,0 +1,2 @@
+# WalkLab uses default rustfmt. This file exists so editors pick up the
+# project formatting hook; add overrides here only if a real need appears.

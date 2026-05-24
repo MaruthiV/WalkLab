@@ -1,0 +1,22 @@
+[package]
+name = "walklab-physics"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "2D rigid-body physics for WalkLab. Hand-written, no Box2D, no Rapier."
+
+[dependencies]
+walklab-core = { path = "../walklab-core" }
+
+[dev-dependencies]
+criterion = { version = "0.5", default-features = false }
+
+[[bench]]
+name = "physics_step"
+harness = false
+
+[lints]
+workspace = true

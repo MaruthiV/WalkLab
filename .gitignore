@@ -1,0 +1,29 @@
+/target
+**/*.rs.bk
+
+# Private design + session docs (not pushed)
+/docs/
+
+# Claude Code project settings
+/.claude/
+
+# IDE / editors
+.vscode/
+.idea/
+*.swp
+*.swo
+*.swn
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Node (used in later milestones)
+node_modules/
+dist/
+.wrangler/
+
+# Bench / profile output
+flamegraph.svg
+perf.data*
+*.profraw

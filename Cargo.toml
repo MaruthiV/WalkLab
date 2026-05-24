@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/walklab-core",
+    "crates/walklab-physics",
+    "examples/falling_boxes",
+]
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.75"
+license = "MIT"
+authors = ["WalkLab Contributors"]
+repository = "https://github.com/walklab/walklab"
+
+[workspace.lints.clippy]
+# Promote a few opinionated lints; the default level is `warn` and CI uses
+# `-D warnings`, so anything listed here becomes a build error.
+needless_pass_by_value = "warn"
+redundant_clone = "warn"
