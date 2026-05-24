@@ -1,18 +1,24 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use walklab_core::Vec2;
 
 use crate::body::Body;
 use crate::broad_phase;
 use crate::contact_box_box;
-use crate::contact_cache::{ContactCache, ContactKey};
+use crate::contact_cache::{CachedImpulse, ContactCache, ContactKey};
 use crate::integrator::{integrate_position, integrate_velocity};
+use crate::joint::{
+    build_joint_solver, solve_joint_positions, solve_joint_velocities, writeback_joint_lambdas,
+    RevoluteJoint,
+};
 use crate::solver::{build_solver_manifold, solve_positions, solve_velocities};
 
 pub type BodyId = u32;
+pub type JointId = u32;
 
 pub struct World {
     pub bodies: Vec<Body>,
+    pub joints: Vec<RevoluteJoint>,
     pub gravity: Vec2,
     pub restitution: f32,
     pub velocity_iterations: usize,
@@ -24,6 +30,7 @@ impl World {
     pub fn new(gravity: Vec2) -> Self {
         Self {
             bodies: Vec::new(),
+            joints: Vec::new(),
             gravity,
             restitution: 0.0,
             velocity_iterations: 8,
@@ -38,14 +45,19 @@ impl World {
         id
     }
 
+    pub fn add_joint(&mut self, joint: RevoluteJoint) -> JointId {
+        let id = self.joints.len() as JointId;
+        self.joints.push(joint);
+        id
+    }
+
     /// Full physics tick:
     /// 1. apply gravity to velocity
-    /// 2. broad + narrow phase ⇒ manifolds
-    /// 3. build solver manifolds (warm-start from cache, 2-point block solve ready)
-    /// 4. PGS velocity solve (block solve for 2-point manifolds)
-    /// 5. integrate position with the corrected velocity
-    /// 6. NGS position solve
-    /// 7. write back accumulated impulses to the cache
+    /// 2. broad + narrow phase ⇒ manifolds; build joint solvers (warm-start)
+    /// 3. PGS velocity solve: joints + contacts, interleaved per iteration
+    /// 4. integrate position with the corrected velocity
+    /// 5. NGS position solve for joints, then contacts
+    /// 6. write back accumulated impulses to caches
     pub fn step(&mut self, dt: f32) {
         for body in &mut self.bodies {
             integrate_velocity(body, dt, self.gravity);
@@ -53,18 +65,36 @@ impl World {
 
         let pairs = broad_phase::brute_force(&self.bodies);
 
+        // Bodies linked by a revolute joint sit at the joint's anchor, so
+        // their shapes will overlap most frames. Filter them out of contact
+        // generation — Box2D's `b2Body::ShouldCollide` does the same. Keyed
+        // by ordered `(lo, hi)` so the filter is symmetric.
+        let joint_pairs: HashSet<(BodyId, BodyId)> = self
+            .joints
+            .iter()
+            .map(|j| {
+                if j.body_a < j.body_b {
+                    (j.body_a, j.body_b)
+                } else {
+                    (j.body_b, j.body_a)
+                }
+            })
+            .collect();
+
         let mut manifolds = Vec::with_capacity(pairs.len());
-        // Parallel arrays to manifolds: keys[m][i] is the cache key for
-        // manifolds[m].points[i]. Sentinel `FeaturePair(0)` is replaced.
         let mut keys: Vec<[Option<ContactKey>; 2]> = Vec::with_capacity(pairs.len());
 
         for (i, j) in pairs {
+            let canonical = if i < j { (i, j) } else { (j, i) };
+            if joint_pairs.contains(&canonical) {
+                continue;
+            }
             let Some(raw) =
                 contact_box_box::box_box(&self.bodies[i as usize], &self.bodies[j as usize])
             else {
                 continue;
             };
-            let mut warm = [0.0f32; 2];
+            let mut warm = [CachedImpulse::ZERO; 2];
             let mut row_keys: [Option<ContactKey>; 2] = [None, None];
             for (k, point) in raw.points().iter().enumerate() {
                 let key = ContactKey::new(i, j, point.feature_pair);
@@ -82,19 +112,44 @@ impl World {
             keys.push(row_keys);
         }
 
+        let mut joint_solvers: Vec<_> = self
+            .joints
+            .iter()
+            .map(|j| build_joint_solver(j, &self.bodies))
+            .collect();
+
+        // Joints first then contacts each iteration would interleave nicely,
+        // but `solve_*_velocities` each loop internally over iterations. For
+        // M3 we keep them as two sequential N-iter passes — contacts and
+        // joints in a pendulum don't share constraint rows, so the coupling
+        // is weak. Revisit when humanoid lands at M4.
+        solve_joint_velocities(
+            &mut joint_solvers,
+            &mut self.bodies,
+            self.velocity_iterations,
+        );
         solve_velocities(&mut manifolds, &mut self.bodies, self.velocity_iterations);
 
         for body in &mut self.bodies {
             integrate_position(body, dt);
         }
 
+        solve_joint_positions(&self.joints, &mut self.bodies, self.position_iterations);
         solve_positions(&manifolds, &mut self.bodies, self.position_iterations);
+
+        writeback_joint_lambdas(&mut self.joints, &joint_solvers);
 
         let mut next_cache = HashMap::with_capacity(manifolds.len() * 2);
         for (m, row_keys) in manifolds.iter().zip(keys.iter()) {
             for (i, key_slot) in row_keys.iter().enumerate().take(m.count as usize) {
                 if let Some(k) = key_slot {
-                    next_cache.insert(*k, m.points[i].lambda);
+                    next_cache.insert(
+                        *k,
+                        CachedImpulse {
+                            lambda_n: m.points[i].lambda_n,
+                            lambda_t: m.points[i].lambda_t,
+                        },
+                    );
                 }
             }
         }
@@ -106,6 +161,7 @@ impl World {
 mod tests {
     use super::*;
     use crate::Shape;
+    use walklab_core::Rot2;
 
     fn unit_box() -> Shape {
         Shape::Box {
@@ -171,6 +227,224 @@ mod tests {
         assert!(box_body.vel.length() < 0.05, "vel = {:?}", box_body.vel);
         let bottom_y = box_body.pos.y - 0.5;
         assert!(bottom_y.abs() < 0.05, "bottom_y = {}", bottom_y);
+    }
+
+    #[test]
+    fn frictionless_box_slides_on_horizontal_ground() {
+        // Sanity: with μ=0 on both bodies, an applied horizontal velocity
+        // persists. Catches the case where the friction term accidentally
+        // damps motion when it shouldn't.
+        let mut w = World::new(Vec2::new(0.0, -9.81));
+        let mut ground = Body::new_static(
+            Vec2::new(0.0, -0.5),
+            Shape::Box {
+                half_extents: Vec2::new(10.0, 0.5),
+            },
+        );
+        ground.friction = 0.0;
+        w.add_body(ground);
+        let mut b = Body::new_dynamic(1.0, 1.0 / 6.0, Vec2::new(0.0, 0.5), unit_box());
+        b.friction = 0.0;
+        b.vel = Vec2::new(1.0, 0.0);
+        w.add_body(b);
+        for _ in 0..400 {
+            w.step(1.0 / 200.0);
+        }
+        let box_body = &w.bodies[1];
+        assert!(box_body.vel.x > 0.99, "vel.x = {}", box_body.vel.x);
+        assert!(box_body.pos.x > 1.95, "pos.x = {}", box_body.pos.x);
+    }
+
+    /// Box on a "tilted plane" simulated by tilting the gravity vector. With
+    /// flat horizontal ground and gravity = (g·sinθ, -g·cosθ), the dynamics
+    /// match a box on a slope of angle θ. Below atan(μ) the box should
+    /// remain stationary; above it the box should slide.
+    fn slope_world(angle_rad: f32, friction: f32) -> World {
+        const G: f32 = 9.81;
+        let gravity = Vec2::new(G * angle_rad.sin(), -G * angle_rad.cos());
+        let mut w = World::new(gravity);
+        let mut ground = Body::new_static(
+            Vec2::new(0.0, -0.5),
+            Shape::Box {
+                half_extents: Vec2::new(50.0, 0.5),
+            },
+        );
+        ground.friction = friction;
+        w.add_body(ground);
+        let mut b = Body::new_dynamic(1.0, 1.0 / 6.0, Vec2::new(0.0, 0.5), unit_box());
+        b.friction = friction;
+        w.add_body(b);
+        w
+    }
+
+    #[test]
+    fn box_holds_on_slope_below_friction_angle() {
+        // μ=0.5 ⇒ slip at atan(0.5) ≈ 26.57°. 20° is comfortably under.
+        let mut w = slope_world(20.0_f32.to_radians(), 0.5);
+        let dt = 1.0 / 200.0;
+        for _ in 0..(2.0 / dt) as usize {
+            w.step(dt);
+        }
+        let b = &w.bodies[1];
+        assert!(
+            b.pos.x.abs() < 0.01,
+            "x drift = {} after 2 s on 20° slope",
+            b.pos.x
+        );
+        assert!(b.vel.length() < 0.01, "|v| = {}", b.vel.length());
+    }
+
+    #[test]
+    fn box_slides_on_slope_above_friction_angle() {
+        // 35° is well above the 26.57° friction angle. Expected analytical
+        // acceleration: g·(sin θ − μ·cos θ) = 1.62 m/s² ⇒ ~3.2 m after 2 s.
+        let mut w = slope_world(35.0_f32.to_radians(), 0.5);
+        let dt = 1.0 / 200.0;
+        for _ in 0..(2.0 / dt) as usize {
+            w.step(dt);
+        }
+        let b = &w.bodies[1];
+        assert!(b.pos.x > 2.5, "x = {} after 2 s on 35° slope", b.pos.x);
+        assert!(b.vel.x > 2.5, "vel.x = {}", b.vel.x);
+    }
+
+    #[test]
+    fn pendulum_period_within_5pct_of_analytical() {
+        // Physical pendulum: 0.2×0.2 box (m=1, I_com=2/300), pinned at its
+        // top edge to a static anchor. Pivot–COM distance d=0.1.
+        //
+        //   T = 2π√(I_pivot / (m·g·d)),   I_pivot = I_com + m·d²
+        //     = 2π√(0.01667 / (1·9.81·0.1)) ≈ 0.819 s
+        //
+        // Small initial angle keeps us in the linear regime where the
+        // amplitude-dependent T correction is O(θ²/16) — at θ=0.05 rad that
+        // is ~0.016%, comfortably under the 5% gate.
+        const G: f32 = 9.81;
+        let mut w = World::new(Vec2::new(0.0, -G));
+        let half = 0.1;
+        let mass = 1.0;
+        let i_com = mass * (4.0 * half * half + 4.0 * half * half) / 12.0;
+        let shape = Shape::Box {
+            half_extents: Vec2::splat(half),
+        };
+        let pivot = Vec2::new(0.0, 0.5);
+        let theta_0 = 0.05f32;
+
+        let a_id = w.add_body(Body::new_static(pivot, shape));
+
+        let r = Rot2::from_angle(theta_0);
+        let mut box_body = Body::new_dynamic(mass, i_com, Vec2::zero(), shape);
+        // Place the box so that its top-edge anchor (local (0, half)) coincides
+        // with the pivot after rotation.
+        let local_anchor_b = Vec2::new(0.0, half);
+        box_body.pos = pivot - r.rotate(local_anchor_b);
+        box_body.rot = r;
+        let b_id = w.add_body(box_body);
+
+        w.add_joint(RevoluteJoint::new(a_id, b_id, Vec2::zero(), local_anchor_b));
+
+        let d = half;
+        let i_pivot = i_com + mass * d * d;
+        let t_expected = 2.0 * std::f32::consts::PI * (i_pivot / (mass * G * d)).sqrt();
+
+        let dt = 1.0 / 400.0;
+        let total_steps = (3.5 * t_expected / dt) as usize;
+        let mut prev_x = w.bodies[b_id as usize].pos.x;
+        let mut prev_t = 0.0f32;
+        let mut t = 0.0f32;
+        let mut crossings: Vec<f32> = Vec::new();
+        for _ in 0..total_steps {
+            w.step(dt);
+            t += dt;
+            let x = w.bodies[b_id as usize].pos.x;
+            // Down-going zero crossing of COM x: pendulum sweeps left through
+            // the bottom. Consecutive crossings are exactly one period apart.
+            if prev_x > 0.0 && x <= 0.0 {
+                let alpha = prev_x / (prev_x - x);
+                crossings.push(prev_t + alpha * dt);
+            }
+            prev_x = x;
+            prev_t = t;
+        }
+        assert!(
+            crossings.len() >= 3,
+            "expected ≥3 crossings, got {}",
+            crossings.len()
+        );
+        let t_measured = crossings[1] - crossings[0];
+        let rel_err = (t_measured - t_expected).abs() / t_expected;
+        assert!(
+            rel_err < 0.05,
+            "T_meas {:.5} vs T_exp {:.5} (rel err {:.3}%)",
+            t_measured,
+            t_expected,
+            rel_err * 100.0
+        );
+    }
+
+    #[test]
+    fn two_link_pendulum_drift_stays_below_hard_gate() {
+        // M3 hard gate: 2-link pendulum stable for 60 s with max anchor drift
+        // < 1e-3 m. Same setup as `examples/pendulum`.
+        const G: f32 = 9.81;
+        let mut w = World::new(Vec2::new(0.0, -G));
+        let half_x = 0.05;
+        let half_y = 0.25;
+        let mass = 1.0;
+        let i_com = mass * (4.0 * half_x * half_x + 4.0 * half_y * half_y) / 12.0;
+        let link_shape = Shape::Box {
+            half_extents: Vec2::new(half_x, half_y),
+        };
+        let anchor_shape = Shape::Box {
+            half_extents: Vec2::splat(0.01),
+        };
+        let pivot = Vec2::new(0.0, 1.5);
+
+        let anchor = w.add_body(Body::new_static(pivot, anchor_shape));
+        let top = w.add_body(Body::new_dynamic(
+            mass,
+            i_com,
+            Vec2::new(0.0, pivot.y - half_y),
+            link_shape,
+        ));
+        let bot = w.add_body(Body::new_dynamic(
+            mass,
+            i_com,
+            Vec2::new(0.0, pivot.y - 3.0 * half_y),
+            link_shape,
+        ));
+
+        w.add_joint(RevoluteJoint::new(
+            anchor,
+            top,
+            Vec2::zero(),
+            Vec2::new(0.0, half_y),
+        ));
+        w.add_joint(RevoluteJoint::new(
+            top,
+            bot,
+            Vec2::new(0.0, -half_y),
+            Vec2::new(0.0, half_y),
+        ));
+        w.bodies[bot as usize].vel = Vec2::new(0.5, 0.0);
+
+        let dt = 1.0 / 200.0;
+        let steps = (60.0 / dt) as usize;
+        let mut max_drift = 0.0f32;
+        for _ in 0..steps {
+            w.step(dt);
+            for j in &w.joints {
+                let d = (j.anchor_b_world(&w.bodies) - j.anchor_a_world(&w.bodies)).length();
+                if d > max_drift {
+                    max_drift = d;
+                }
+            }
+        }
+        assert!(
+            max_drift < 1e-3,
+            "2-link pendulum max anchor drift = {} (gate is 1e-3)",
+            max_drift
+        );
     }
 
     #[test]

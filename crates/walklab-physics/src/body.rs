@@ -3,6 +3,10 @@ use walklab_core::{Rot2, Vec2};
 use crate::aabb::Aabb;
 use crate::shape::Shape;
 
+/// Box2D's default static-friction coefficient. Used when a body is created
+/// without an explicit friction; combined per-contact via `sqrt(μ_a · μ_b)`.
+pub const DEFAULT_FRICTION: f32 = 0.5;
+
 #[derive(Clone, Debug)]
 pub struct Body {
     pub pos: Vec2,
@@ -13,6 +17,7 @@ pub struct Body {
     /// branch-free on the common dynamic path.
     pub inv_mass: f32,
     pub inv_inertia: f32,
+    pub friction: f32,
     pub shape: Shape,
 }
 
@@ -27,6 +32,7 @@ impl Body {
             ang_vel: 0.0,
             inv_mass: 1.0 / mass,
             inv_inertia: 1.0 / inertia,
+            friction: DEFAULT_FRICTION,
             shape,
         }
     }
@@ -39,8 +45,15 @@ impl Body {
             ang_vel: 0.0,
             inv_mass: 0.0,
             inv_inertia: 0.0,
+            friction: DEFAULT_FRICTION,
             shape,
         }
+    }
+
+    pub fn with_friction(mut self, friction: f32) -> Self {
+        assert!(friction >= 0.0, "friction must be ≥ 0");
+        self.friction = friction;
+        self
     }
 
     #[inline]

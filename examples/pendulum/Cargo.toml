@@ -1,0 +1,16 @@
+[package]
+name = "pendulum"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "M3 example: 2-link pendulum, 60 s. Anchor drift gate < 1e-3 m."
+
+[dependencies]
+walklab-core = { path = "../../crates/walklab-core" }
+walklab-physics = { path = "../../crates/walklab-physics" }
+
+[lints]
+workspace = true

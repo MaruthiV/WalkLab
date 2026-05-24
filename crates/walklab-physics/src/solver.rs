@@ -2,6 +2,7 @@ use walklab_core::{Rot2, Vec2};
 
 use crate::body::Body;
 use crate::contact::{ContactManifold, FeaturePair};
+use crate::contact_cache::CachedImpulse;
 use crate::world::BodyId;
 
 /// Approach speeds below this get zero restitution bias. Without the gate, a
@@ -31,11 +32,17 @@ pub struct ContactSolvePoint {
     pub r_a: Vec2,
     pub r_b: Vec2,
     pub bias: f32,
-    pub lambda: f32,
+    /// Accumulated normal impulse for this point.
+    pub lambda_n: f32,
+    /// Accumulated tangent (friction) impulse for this point.
+    pub lambda_t: f32,
     pub feature_pair: FeaturePair,
     /// `1 / k_n` for this row (the diagonal of the 2×2 effective-mass matrix
     /// in the 2-point case). Used directly for the 1-point PGS step.
-    pub eff_mass: f32,
+    pub eff_mass_n: f32,
+    /// `1 / k_t` for the tangent row. Friction is solved per point (not as a
+    /// block), so the off-diagonal between the two tangent rows is ignored.
+    pub eff_mass_t: f32,
 }
 
 /// One manifold's worth of contact rows for the solver. Stays grouped so the
@@ -51,6 +58,9 @@ pub struct ContactSolverManifold {
     /// Off-diagonal of the 2×2 effective-mass matrix. Only meaningful when
     /// `count == 2`.
     pub k_12: f32,
+    /// Combined friction `sqrt(μ_a · μ_b)`. Box2D's geometric mean — preserves
+    /// the friction-pair symmetry (μ ↔ μ swaps the two bodies trivially).
+    pub friction: f32,
 }
 
 /// Velocity of `body` at world offset `r` from its center of mass.
@@ -68,8 +78,16 @@ pub fn apply_impulse_at(body: &mut Body, j: Vec2, r: Vec2) {
     body.ang_vel += r.cross(j) * body.inv_inertia;
 }
 
-/// Build a solver manifold from a SAT manifold + body pair. `warm_lambdas[i]`
-/// supplies the previous-frame accumulated normal impulse for point `i`
+/// 2D right-perpendicular: `t = (−n.y, n.x)`. With `n` pointing A→B, `t`
+/// orients counterclockwise of the normal — the friction sign convention
+/// matches Box2D.
+#[inline]
+fn tangent_of(normal: Vec2) -> Vec2 {
+    Vec2::new(-normal.y, normal.x)
+}
+
+/// Build a solver manifold from a SAT manifold + body pair. `warm[i]` supplies
+/// the previous-frame accumulated normal and tangent impulses for point `i`
 /// (zero if this contact is new). For a 1-point manifold, only index 0 is
 /// consulted.
 pub fn build_solver_manifold(
@@ -78,11 +96,13 @@ pub fn build_solver_manifold(
     body_b: BodyId,
     manifold: &ContactManifold,
     restitution: f32,
-    warm_lambdas: [f32; 2],
+    warm: [CachedImpulse; 2],
 ) -> ContactSolverManifold {
     let a = &bodies[body_a as usize];
     let b = &bodies[body_b as usize];
     let normal = manifold.normal;
+    let tangent = tangent_of(normal);
+    let friction = (a.friction * b.friction).max(0.0).sqrt();
 
     let mut points = [empty_point(), empty_point()];
     for (i, p) in manifold.points().iter().enumerate() {
@@ -92,7 +112,12 @@ pub fn build_solver_manifold(
             + b.inv_mass
             + a.inv_inertia * sqr(r_a.cross(normal))
             + b.inv_inertia * sqr(r_b.cross(normal));
-        let eff_mass = if k_n > 0.0 { 1.0 / k_n } else { 0.0 };
+        let k_t = a.inv_mass
+            + b.inv_mass
+            + a.inv_inertia * sqr(r_a.cross(tangent))
+            + b.inv_inertia * sqr(r_b.cross(tangent));
+        let eff_mass_n = if k_n > 0.0 { 1.0 / k_n } else { 0.0 };
+        let eff_mass_t = if k_t > 0.0 { 1.0 / k_t } else { 0.0 };
 
         let v_a = velocity_at(a, r_a);
         let v_b = velocity_at(b, r_b);
@@ -111,9 +136,11 @@ pub fn build_solver_manifold(
             r_a,
             r_b,
             bias,
-            lambda: warm_lambdas[i],
+            lambda_n: warm[i].lambda_n,
+            lambda_t: warm[i].lambda_t,
             feature_pair: p.feature_pair,
-            eff_mass,
+            eff_mass_n,
+            eff_mass_t,
         };
     }
 
@@ -133,28 +160,37 @@ pub fn build_solver_manifold(
         count: manifold.count,
         points,
         k_12,
+        friction,
     }
 }
 
-/// PGS with block solve for 2-point manifolds. Warm-starts using each
-/// manifold's accumulated `lambda` (carried from the previous frame), then
-/// sweeps `iterations` times.
+/// PGS with block solve for 2-point manifolds and per-point tangent friction.
+/// Warm-starts using each point's accumulated normal + tangent λ (carried
+/// from the previous frame), then sweeps `iterations` times. Each iteration
+/// solves friction first (clamped to ±μ·λ_n using the *current* λ_n) and then
+/// the normal constraints — Box2D's `b2ContactSolver` order.
 pub fn solve_velocities(
     manifolds: &mut [ContactSolverManifold],
     bodies: &mut [Body],
     iterations: usize,
 ) {
     for m in manifolds.iter() {
+        let tangent = tangent_of(m.normal);
         let (a, b) = get_two_mut(bodies, m.body_a, m.body_b);
         for i in 0..m.count as usize {
-            let impulse = m.normal * m.points[i].lambda;
-            apply_impulse_at(a, -impulse, m.points[i].r_a);
-            apply_impulse_at(b, impulse, m.points[i].r_b);
+            let p = &m.points[i];
+            let impulse = m.normal * p.lambda_n + tangent * p.lambda_t;
+            apply_impulse_at(a, -impulse, p.r_a);
+            apply_impulse_at(b, impulse, p.r_b);
         }
     }
     for _ in 0..iterations {
         for m in manifolds.iter_mut() {
             let (a, b) = get_two_mut(bodies, m.body_a, m.body_b);
+            // Friction first — Box2D solves tangent before normal each iter.
+            for i in 0..m.count as usize {
+                solve_friction(m, i, a, b);
+            }
             match m.count {
                 1 => solve_velocity_solo(m, 0, a, b),
                 2 => solve_velocity_block_2pt(m, a, b),
@@ -164,16 +200,37 @@ pub fn solve_velocities(
     }
 }
 
+/// Tangent (friction) PGS step for one point. Coulomb cone clamp uses the
+/// *current* `lambda_n`, which is why friction is solved separately from the
+/// normal block in 2D — keeps the clamp local and lets the normal solver
+/// continue to operate as a pure 2×2 LCP. Box2D `b2ContactSolver`, friction
+/// section.
+fn solve_friction(m: &mut ContactSolverManifold, idx: usize, a: &mut Body, b: &mut Body) {
+    let tangent = tangent_of(m.normal);
+    let p = &mut m.points[idx];
+    let v_a = velocity_at(a, p.r_a);
+    let v_b = velocity_at(b, p.r_b);
+    let v_t = (v_b - v_a).dot(tangent);
+    let delta = -v_t * p.eff_mass_t;
+    let max = m.friction * p.lambda_n;
+    let new_lambda_t = (p.lambda_t + delta).clamp(-max, max);
+    let applied = new_lambda_t - p.lambda_t;
+    p.lambda_t = new_lambda_t;
+    let impulse = tangent * applied;
+    apply_impulse_at(a, -impulse, p.r_a);
+    apply_impulse_at(b, impulse, p.r_b);
+}
+
 /// Sequential PGS step on a single point of a manifold.
 fn solve_velocity_solo(m: &mut ContactSolverManifold, idx: usize, a: &mut Body, b: &mut Body) {
     let p = &mut m.points[idx];
     let v_a = velocity_at(a, p.r_a);
     let v_b = velocity_at(b, p.r_b);
     let v_n = (v_b - v_a).dot(m.normal);
-    let delta = -(v_n + p.bias) * p.eff_mass;
-    let new_lambda = (p.lambda + delta).max(0.0);
-    let applied = new_lambda - p.lambda;
-    p.lambda = new_lambda;
+    let delta = -(v_n + p.bias) * p.eff_mass_n;
+    let new_lambda = (p.lambda_n + delta).max(0.0);
+    let applied = new_lambda - p.lambda_n;
+    p.lambda_n = new_lambda;
     let impulse = m.normal * applied;
     apply_impulse_at(a, -impulse, p.r_a);
     apply_impulse_at(b, impulse, p.r_b);
@@ -186,13 +243,13 @@ fn solve_velocity_solo(m: &mut ContactSolverManifold, idx: usize, a: &mut Body, 
 /// fixes the tall-stack instability we hit in M2.
 fn solve_velocity_block_2pt(m: &mut ContactSolverManifold, a: &mut Body, b: &mut Body) {
     let normal = m.normal;
-    let k_11 = if m.points[0].eff_mass > 0.0 {
-        1.0 / m.points[0].eff_mass
+    let k_11 = if m.points[0].eff_mass_n > 0.0 {
+        1.0 / m.points[0].eff_mass_n
     } else {
         return;
     };
-    let k_22 = if m.points[1].eff_mass > 0.0 {
-        1.0 / m.points[1].eff_mass
+    let k_22 = if m.points[1].eff_mass_n > 0.0 {
+        1.0 / m.points[1].eff_mass_n
     } else {
         return;
     };
@@ -206,7 +263,7 @@ fn solve_velocity_block_2pt(m: &mut ContactSolverManifold, a: &mut Body, b: &mut
     }
     let inv_det = 1.0 / det;
 
-    let lambda_curr = (m.points[0].lambda, m.points[1].lambda);
+    let lambda_curr = (m.points[0].lambda_n, m.points[1].lambda_n);
 
     let v_a0 = velocity_at(a, m.points[0].r_a);
     let v_b0 = velocity_at(b, m.points[0].r_b);
@@ -270,8 +327,8 @@ fn apply_block_delta(
     lambda_new: (f32, f32),
     delta: (f32, f32),
 ) {
-    m.points[0].lambda = lambda_new.0;
-    m.points[1].lambda = lambda_new.1;
+    m.points[0].lambda_n = lambda_new.0;
+    m.points[1].lambda_n = lambda_new.1;
     let impulse_0 = m.normal * delta.0;
     let impulse_1 = m.normal * delta.1;
     apply_impulse_at(a, -impulse_0, m.points[0].r_a);
@@ -345,9 +402,11 @@ fn empty_point() -> ContactSolvePoint {
         r_a: Vec2::zero(),
         r_b: Vec2::zero(),
         bias: 0.0,
-        lambda: 0.0,
+        lambda_n: 0.0,
+        lambda_t: 0.0,
         feature_pair: FeaturePair(0),
-        eff_mass: 0.0,
+        eff_mass_n: 0.0,
+        eff_mass_t: 0.0,
     }
 }
 
@@ -428,6 +487,21 @@ mod tests {
         }
     }
 
+    const COLD: [CachedImpulse; 2] = [CachedImpulse::ZERO; 2];
+
+    fn warm_n(n0: f32, n1: f32) -> [CachedImpulse; 2] {
+        [
+            CachedImpulse {
+                lambda_n: n0,
+                lambda_t: 0.0,
+            },
+            CachedImpulse {
+                lambda_n: n1,
+                lambda_t: 0.0,
+            },
+        ]
+    }
+
     #[test]
     fn impulse_at_center_only_changes_linear_velocity() {
         let mut b = unit_box_body(0.0, 0.0);
@@ -474,7 +548,7 @@ mod tests {
         bodies[1].vel = Vec2::new(-1.0, 0.0);
         let normal = Vec2::new(1.0, 0.0);
         let raw = one_point(normal, Vec2::new(0.4, 0.0), Vec2::new(-0.4, 0.0), 0);
-        let mut m = build_solver_manifold(&bodies, 0, 1, &raw, 0.0, [0.0, 0.0]);
+        let mut m = build_solver_manifold(&bodies, 0, 1, &raw, 0.0, COLD);
         solve_velocities(std::slice::from_mut(&mut m), &mut bodies, 8);
         let v_rel_n = (bodies[1].vel - bodies[0].vel).dot(normal);
         assert!(approx(v_rel_n, 0.0, 1e-5), "v_rel_n = {}", v_rel_n);
@@ -489,9 +563,9 @@ mod tests {
         bodies[1].vel = Vec2::new(1.0, 0.0);
         let normal = Vec2::new(1.0, 0.0);
         let raw = one_point(normal, Vec2::new(0.4, 0.0), Vec2::new(-0.4, 0.0), 0);
-        let mut m = build_solver_manifold(&bodies, 0, 1, &raw, 0.0, [0.0, 0.0]);
+        let mut m = build_solver_manifold(&bodies, 0, 1, &raw, 0.0, COLD);
         solve_velocities(std::slice::from_mut(&mut m), &mut bodies, 8);
-        assert_eq!(m.points[0].lambda, 0.0);
+        assert_eq!(m.points[0].lambda_n, 0.0);
         assert!(approx(bodies[0].vel.x, -1.0, 1e-6));
         assert!(approx(bodies[1].vel.x, 1.0, 1e-6));
     }
@@ -509,11 +583,11 @@ mod tests {
         let mut bodies = vec![ground, faller];
         let normal = Vec2::new(0.0, 1.0);
         let raw = one_point(normal, Vec2::new(0.0, 0.5), Vec2::new(0.0, -0.5), 0);
-        let mut m = build_solver_manifold(&bodies, 0, 1, &raw, 0.0, [0.0, 0.0]);
+        let mut m = build_solver_manifold(&bodies, 0, 1, &raw, 0.0, COLD);
         solve_velocities(std::slice::from_mut(&mut m), &mut bodies, 8);
         assert_eq!(bodies[0].vel, Vec2::zero());
         assert!(approx(bodies[1].vel.y, 0.0, 1e-5));
-        assert!(m.points[0].lambda > 0.0);
+        assert!(m.points[0].lambda_n > 0.0);
     }
 
     #[test]
@@ -524,7 +598,7 @@ mod tests {
         let normal = Vec2::new(1.0, 0.0);
         let v_n_pre = (bodies[1].vel - bodies[0].vel).dot(normal);
         let raw = one_point(normal, Vec2::new(0.4, 0.0), Vec2::new(-0.4, 0.0), 0);
-        let mut m = build_solver_manifold(&bodies, 0, 1, &raw, 1.0, [0.0, 0.0]);
+        let mut m = build_solver_manifold(&bodies, 0, 1, &raw, 1.0, COLD);
         solve_velocities(std::slice::from_mut(&mut m), &mut bodies, 8);
         let v_n_post = (bodies[1].vel - bodies[0].vel).dot(normal);
         assert!(
@@ -542,7 +616,7 @@ mod tests {
         bodies[1].vel = Vec2::new(-0.2, 0.0);
         let normal = Vec2::new(1.0, 0.0);
         let raw = one_point(normal, Vec2::new(0.4, 0.0), Vec2::new(-0.4, 0.0), 0);
-        let mut m = build_solver_manifold(&bodies, 0, 1, &raw, 1.0, [0.0, 0.0]);
+        let mut m = build_solver_manifold(&bodies, 0, 1, &raw, 1.0, COLD);
         solve_velocities(std::slice::from_mut(&mut m), &mut bodies, 8);
         let v_n_post = (bodies[1].vel - bodies[0].vel).dot(normal);
         assert!(approx(v_n_post, 0.0, 1e-5));
@@ -556,7 +630,7 @@ mod tests {
         let normal = Vec2::new(1.0, 0.0);
         let v_n_pre = (bodies[1].vel - bodies[0].vel).dot(normal);
         let raw = one_point(normal, Vec2::new(0.4, 0.0), Vec2::new(-0.4, 0.0), 0);
-        let mut m = build_solver_manifold(&bodies, 0, 1, &raw, 0.5, [0.0, 0.0]);
+        let mut m = build_solver_manifold(&bodies, 0, 1, &raw, 0.5, COLD);
         solve_velocities(std::slice::from_mut(&mut m), &mut bodies, 8);
         let v_n_post = (bodies[1].vel - bodies[0].vel).dot(normal);
         assert!(approx(v_n_post, -0.5 * v_n_pre, 1e-4));
@@ -567,7 +641,7 @@ mod tests {
         let mut bodies = vec![unit_box_body(-0.4, 0.0), unit_box_body(0.4, 0.0)];
         let normal = Vec2::new(1.0, 0.0);
         let raw = one_point(normal, Vec2::new(0.4, 0.0), Vec2::new(-0.4, 0.0), 0);
-        let mut m = build_solver_manifold(&bodies, 0, 1, &raw, 0.0, [2.0, 0.0]);
+        let mut m = build_solver_manifold(&bodies, 0, 1, &raw, 0.0, warm_n(2.0, 0.0));
         solve_velocities(std::slice::from_mut(&mut m), &mut bodies, 0);
         assert!(approx(bodies[0].vel.x, -2.0, 1e-6));
         assert!(approx(bodies[1].vel.x, 2.0, 1e-6));
@@ -589,7 +663,7 @@ mod tests {
             Vec2::new(0.5, 0.5),
             Vec2::new(0.5, -0.5),
         );
-        let mut m = build_solver_manifold(&bodies, 0, 1, &raw, 0.0, [0.0, 0.0]);
+        let mut m = build_solver_manifold(&bodies, 0, 1, &raw, 0.0, COLD);
         solve_velocities(std::slice::from_mut(&mut m), &mut bodies, 1);
         // No relative motion at either corner.
         let v_rel = bodies[1].vel - bodies[0].vel;
@@ -622,16 +696,16 @@ mod tests {
             Vec2::new(0.5, 0.5),
             Vec2::new(0.5, -0.5),
         );
-        let mut m = build_solver_manifold(&bodies, 0, 1, &raw, 0.0, [0.0, 0.0]);
+        let mut m = build_solver_manifold(&bodies, 0, 1, &raw, 0.0, COLD);
         solve_velocities(std::slice::from_mut(&mut m), &mut bodies, 1);
-        assert!(approx(m.points[0].lambda, m.points[1].lambda, 1e-5));
+        assert!(approx(m.points[0].lambda_n, m.points[1].lambda_n, 1e-5));
     }
 
     fn overlap_solver_manifold_xaxis(bodies: &[Body]) -> ContactSolverManifold {
         let mid = (bodies[0].pos + bodies[1].pos) * 0.5;
         let normal = Vec2::new(1.0, 0.0);
         let raw = one_point(normal, mid - bodies[0].pos, mid - bodies[1].pos, 0);
-        build_solver_manifold(bodies, 0, 1, &raw, 0.0, [0.0, 0.0])
+        build_solver_manifold(bodies, 0, 1, &raw, 0.0, COLD)
     }
 
     #[test]
@@ -673,7 +747,7 @@ mod tests {
         let mut bodies = vec![ground, box_body];
         let normal = Vec2::new(0.0, 1.0);
         let raw = one_point(normal, Vec2::new(0.0, 0.5), Vec2::new(0.0, -0.5), 0);
-        let m = build_solver_manifold(&bodies, 0, 1, &raw, 0.0, [0.0, 0.0]);
+        let m = build_solver_manifold(&bodies, 0, 1, &raw, 0.0, COLD);
         let ground_before = bodies[0].pos;
         let _ = solve_positions(&[m], &mut bodies, 3);
         assert_eq!(bodies[0].pos, ground_before);
@@ -693,9 +767,115 @@ mod tests {
         ];
         let normal = Vec2::new(0.0, 1.0);
         let raw_lo = one_point(normal, Vec2::new(0.0, 0.5), Vec2::new(0.0, -0.5), 0);
-        let m01 = build_solver_manifold(&bodies, 0, 1, &raw_lo, 0.0, [0.0, 0.0]);
-        let m12 = build_solver_manifold(&bodies, 1, 2, &raw_lo, 0.0, [0.0, 0.0]);
+        let m01 = build_solver_manifold(&bodies, 0, 1, &raw_lo, 0.0, COLD);
+        let m12 = build_solver_manifold(&bodies, 1, 2, &raw_lo, 0.0, COLD);
         let residual = solve_positions(&[m01, m12], &mut bodies, 60);
         assert!(residual <= 2.0 * PENETRATION_SLOP, "residual {}", residual);
+    }
+
+    #[test]
+    fn friction_zero_does_not_resist_sliding() {
+        // Two stacked boxes: top has horizontal velocity, both have μ=0.
+        let mut bodies = vec![unit_box_body(0.0, 0.0), unit_box_body(0.0, 1.0)];
+        bodies[0].friction = 0.0;
+        bodies[1].friction = 0.0;
+        bodies[1].vel = Vec2::new(1.0, 0.0);
+        let normal = Vec2::new(0.0, 1.0);
+        let raw = two_points(
+            normal,
+            Vec2::new(-0.5, 0.5),
+            Vec2::new(-0.5, -0.5),
+            Vec2::new(0.5, 0.5),
+            Vec2::new(0.5, -0.5),
+        );
+        let mut m = build_solver_manifold(&bodies, 0, 1, &raw, 0.0, COLD);
+        solve_velocities(std::slice::from_mut(&mut m), &mut bodies, 8);
+        // Tangential velocity preserved since μ=0.
+        assert!(
+            approx(bodies[1].vel.x, 1.0, 1e-5),
+            "vel.x = {}",
+            bodies[1].vel.x
+        );
+    }
+
+    #[test]
+    fn friction_high_zeros_tangent_velocity_at_contact() {
+        // Friction kills tangential velocity *at the contact point*, not the
+        // body COM. The impulse applied at r_b generates a balancing angular
+        // velocity; the body keeps translating + rotating, but the contact-
+        // point velocity is zero in the tangent direction.
+        let ground = Body::new_static(
+            Vec2::new(0.0, -1.0),
+            Shape::Box {
+                half_extents: Vec2::new(10.0, 0.5),
+            },
+        )
+        .with_friction(1.0);
+        let mut box_a = unit_box_body(0.0, 0.0);
+        box_a.friction = 1.0;
+        box_a.vel = Vec2::new(1.0, -1.0);
+        let mut bodies = vec![ground, box_a];
+        let normal = Vec2::new(0.0, 1.0);
+        let raw = one_point(normal, Vec2::new(0.0, 0.5), Vec2::new(0.0, -0.5), 0);
+        let mut m = build_solver_manifold(&bodies, 0, 1, &raw, 0.0, COLD);
+        solve_velocities(std::slice::from_mut(&mut m), &mut bodies, 8);
+        let tangent = tangent_of(normal);
+        let v_contact = velocity_at(&bodies[1], m.points[0].r_b);
+        let v_t = v_contact.dot(tangent);
+        assert!(v_t.abs() < 1e-5, "v_t at contact = {} (should be ≈0)", v_t);
+    }
+
+    #[test]
+    fn friction_clamp_caps_tangent_impulse() {
+        // Strong horizontal velocity, modest friction → tangent impulse is
+        // clamped to μ·λ_n. Direction: tangent = perp(normal) = (-1, 0); the
+        // box moving in +x has v_t = -10, so λ_t resolves positive (impulse
+        // applied to B as tangent · λ_t = (-1,0) · 0.25 = (-0.25, 0)).
+        let ground = Body::new_static(
+            Vec2::new(0.0, -1.0),
+            Shape::Box {
+                half_extents: Vec2::new(10.0, 0.5),
+            },
+        )
+        .with_friction(0.25);
+        let mut box_a = unit_box_body(0.0, 0.0);
+        box_a.friction = 0.25;
+        box_a.vel = Vec2::new(10.0, -1.0);
+        let mut bodies = vec![ground, box_a];
+        let normal = Vec2::new(0.0, 1.0);
+        let raw = one_point(normal, Vec2::new(0.0, 0.5), Vec2::new(0.0, -0.5), 0);
+        let mut m = build_solver_manifold(&bodies, 0, 1, &raw, 0.0, COLD);
+        solve_velocities(std::slice::from_mut(&mut m), &mut bodies, 8);
+        // λ_n ≈ 1, μ = 0.25 ⇒ |λ_t| capped at 0.25; vx reduced by 0.25.
+        assert!(
+            approx(bodies[1].vel.x, 9.75, 1e-4),
+            "vel.x = {} (expected 9.75)",
+            bodies[1].vel.x
+        );
+        assert!(
+            approx(m.points[0].lambda_t, 0.25, 1e-4),
+            "λ_t = {} (expected 0.25)",
+            m.points[0].lambda_t
+        );
+    }
+
+    #[test]
+    fn friction_warm_start_applies_tangent_impulse() {
+        let mut bodies = vec![unit_box_body(0.0, 0.0), unit_box_body(0.0, 1.0)];
+        let normal = Vec2::new(0.0, 1.0);
+        let raw = one_point(normal, Vec2::new(0.0, 0.5), Vec2::new(0.0, -0.5), 0);
+        let warm = [
+            CachedImpulse {
+                lambda_n: 0.0,
+                lambda_t: 0.5,
+            },
+            CachedImpulse::ZERO,
+        ];
+        let mut m = build_solver_manifold(&bodies, 0, 1, &raw, 0.0, warm);
+        solve_velocities(std::slice::from_mut(&mut m), &mut bodies, 0);
+        // tangent = perp(normal) = (-1, 0). Impulse +tangent·0.5 onto B,
+        // -tangent·0.5 onto A. So bodies[0].vel.x = +0.5, bodies[1].vel.x = -0.5.
+        assert!(approx(bodies[0].vel.x, 0.5, 1e-5));
+        assert!(approx(bodies[1].vel.x, -0.5, 1e-5));
     }
 }

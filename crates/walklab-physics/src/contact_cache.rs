@@ -30,12 +30,28 @@ impl ContactKey {
     }
 }
 
-/// Per-contact accumulated normal impulse, keyed for warm-starting next
-/// frame's PGS pass. Warm-starting typically buys 2–4× iteration reduction
-/// on resting stacks, which is the whole point of M2.
+/// Accumulated normal + tangent impulses for one contact point, persisted
+/// across frames for warm-starting the PGS pass. Both are needed: M3 added
+/// the tangent impulse for friction.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct CachedImpulse {
+    pub lambda_n: f32,
+    pub lambda_t: f32,
+}
+
+impl CachedImpulse {
+    pub const ZERO: Self = Self {
+        lambda_n: 0.0,
+        lambda_t: 0.0,
+    };
+}
+
+/// Per-contact accumulated impulses, keyed for warm-starting next frame's
+/// PGS pass. Warm-starting typically buys 2–4× iteration reduction on
+/// resting stacks, which is the whole point of M2.
 #[derive(Default, Debug)]
 pub struct ContactCache {
-    entries: HashMap<ContactKey, f32>,
+    entries: HashMap<ContactKey, CachedImpulse>,
 }
 
 impl ContactCache {
@@ -43,9 +59,12 @@ impl ContactCache {
         Self::default()
     }
 
-    /// Lambda from the previous frame, or 0.0 if this contact is new.
-    pub fn lookup(&self, key: &ContactKey) -> f32 {
-        self.entries.get(key).copied().unwrap_or(0.0)
+    /// Impulses from the previous frame, or zero if this contact is new.
+    pub fn lookup(&self, key: &ContactKey) -> CachedImpulse {
+        self.entries
+            .get(key)
+            .copied()
+            .unwrap_or(CachedImpulse::ZERO)
     }
 
     pub fn len(&self) -> usize {
@@ -56,10 +75,10 @@ impl ContactCache {
         self.entries.is_empty()
     }
 
-    /// Replace the cache wholesale with this frame's `(key → lambda)` map.
+    /// Replace the cache wholesale with this frame's `(key → impulse)` map.
     /// Keys missing from `new_entries` (contacts that disappeared) are dropped
     /// — that's the invalidation rule from the M2 spec.
-    pub fn replace(&mut self, new_entries: HashMap<ContactKey, f32>) {
+    pub fn replace(&mut self, new_entries: HashMap<ContactKey, CachedImpulse>) {
         self.entries = new_entries;
     }
 }
@@ -72,10 +91,17 @@ mod tests {
         FeaturePair(n)
     }
 
+    fn imp(n: f32, t: f32) -> CachedImpulse {
+        CachedImpulse {
+            lambda_n: n,
+            lambda_t: t,
+        }
+    }
+
     #[test]
     fn empty_cache_returns_zero() {
         let c = ContactCache::new();
-        assert_eq!(c.lookup(&ContactKey::new(0, 1, fp(7))), 0.0);
+        assert_eq!(c.lookup(&ContactKey::new(0, 1, fp(7))), CachedImpulse::ZERO);
         assert_eq!(c.len(), 0);
         assert!(c.is_empty());
     }
@@ -84,11 +110,11 @@ mod tests {
     fn replace_makes_entries_lookupable() {
         let mut c = ContactCache::new();
         let mut next = HashMap::new();
-        next.insert(ContactKey::new(0, 1, fp(7)), 1.25);
-        next.insert(ContactKey::new(2, 3, fp(11)), 0.5);
+        next.insert(ContactKey::new(0, 1, fp(7)), imp(1.25, 0.5));
+        next.insert(ContactKey::new(2, 3, fp(11)), imp(0.5, -0.25));
         c.replace(next);
-        assert_eq!(c.lookup(&ContactKey::new(0, 1, fp(7))), 1.25);
-        assert_eq!(c.lookup(&ContactKey::new(2, 3, fp(11))), 0.5);
+        assert_eq!(c.lookup(&ContactKey::new(0, 1, fp(7))), imp(1.25, 0.5));
+        assert_eq!(c.lookup(&ContactKey::new(2, 3, fp(11))), imp(0.5, -0.25));
         assert_eq!(c.len(), 2);
     }
 
@@ -96,15 +122,15 @@ mod tests {
     fn replace_drops_missing_entries() {
         let mut c = ContactCache::new();
         let mut first = HashMap::new();
-        first.insert(ContactKey::new(0, 1, fp(7)), 2.0);
-        first.insert(ContactKey::new(2, 3, fp(7)), 3.0);
+        first.insert(ContactKey::new(0, 1, fp(7)), imp(2.0, 0.1));
+        first.insert(ContactKey::new(2, 3, fp(7)), imp(3.0, 0.2));
         c.replace(first);
         // Next frame, only one of the contacts persists.
         let mut next = HashMap::new();
-        next.insert(ContactKey::new(0, 1, fp(7)), 2.5);
+        next.insert(ContactKey::new(0, 1, fp(7)), imp(2.5, 0.15));
         c.replace(next);
-        assert_eq!(c.lookup(&ContactKey::new(0, 1, fp(7))), 2.5);
-        assert_eq!(c.lookup(&ContactKey::new(2, 3, fp(7))), 0.0);
+        assert_eq!(c.lookup(&ContactKey::new(0, 1, fp(7))), imp(2.5, 0.15));
+        assert_eq!(c.lookup(&ContactKey::new(2, 3, fp(7))), CachedImpulse::ZERO);
         assert_eq!(c.len(), 1);
     }
 
@@ -116,20 +142,20 @@ mod tests {
 
         let mut c = ContactCache::new();
         let mut entries = HashMap::new();
-        entries.insert(k_ab, 0.75);
+        entries.insert(k_ab, imp(0.75, 0.0));
         c.replace(entries);
         // Lookup via the reversed call order still hits the same entry.
-        assert_eq!(c.lookup(&k_ba), 0.75);
+        assert_eq!(c.lookup(&k_ba), imp(0.75, 0.0));
     }
 
     #[test]
     fn distinct_feature_pairs_are_separate_entries() {
         let mut c = ContactCache::new();
         let mut entries = HashMap::new();
-        entries.insert(ContactKey::new(0, 1, fp(7)), 1.0);
-        entries.insert(ContactKey::new(0, 1, fp(8)), 2.0);
+        entries.insert(ContactKey::new(0, 1, fp(7)), imp(1.0, 0.0));
+        entries.insert(ContactKey::new(0, 1, fp(8)), imp(2.0, 0.0));
         c.replace(entries);
-        assert_eq!(c.lookup(&ContactKey::new(0, 1, fp(7))), 1.0);
-        assert_eq!(c.lookup(&ContactKey::new(0, 1, fp(8))), 2.0);
+        assert_eq!(c.lookup(&ContactKey::new(0, 1, fp(7))), imp(1.0, 0.0));
+        assert_eq!(c.lookup(&ContactKey::new(0, 1, fp(8))), imp(2.0, 0.0));
     }
 }

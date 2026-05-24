@@ -5,6 +5,7 @@ members = [
     "crates/walklab-physics",
     "examples/box_stack",
     "examples/falling_boxes",
+    "examples/pendulum",
 ]
 
 [workspace.package]
