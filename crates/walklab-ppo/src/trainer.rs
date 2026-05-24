@@ -93,15 +93,24 @@ impl Trainer {
         if self.last_obs.is_empty() {
             self.last_obs = env.reset();
         }
+        let obs_rms = if self.config.normalise_obs {
+            Some(&mut self.obs_rms)
+        } else {
+            None
+        };
         let rollout = collect_rollout(
             env,
             &self.ac,
             self.config.num_steps,
             &mut self.last_obs,
             &mut self.rng,
+            obs_rms,
         );
-        let last_obs_tensor =
-            Tensor::from_data(self.last_obs.clone(), &[env.num_envs(), env.obs_dim()]);
+        let mut boot_obs = self.last_obs.clone();
+        if self.config.normalise_obs {
+            self.obs_rms.normalise(&mut boot_obs);
+        }
+        let last_obs_tensor = Tensor::from_data(boot_obs, &[env.num_envs(), env.obs_dim()]);
         let (_, last_value_tensor) = self.ac.forward(&last_obs_tensor);
         let last_values: Vec<f32> = last_value_tensor.data().to_vec();
         let gae = compute_gae(

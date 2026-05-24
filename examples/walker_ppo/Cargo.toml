@@ -1,0 +1,17 @@
+[package]
+name = "walker_ppo"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "M7: PPO trains Walker2D to stand (gate <10 min CPU) then to walk."
+
+[dependencies]
+walklab-autodiff = { path = "../../crates/walklab-autodiff" }
+walklab-humanoid = { path = "../../crates/walklab-humanoid" }
+walklab-ppo = { path = "../../crates/walklab-ppo" }
+
+[lints]
+workspace = true

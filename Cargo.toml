@@ -13,6 +13,7 @@ members = [
     "examples/pendulum",
     "examples/pendulum_ppo",
     "examples/ragdoll",
+    "examples/walker_ppo",
 ]
 
 [workspace.package]

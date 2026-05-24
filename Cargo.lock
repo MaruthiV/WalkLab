@@ -401,6 +401,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "walker_ppo"
+version = "0.0.1"
+dependencies = [
+ "walklab-autodiff",
+ "walklab-humanoid",
+ "walklab-ppo",
+]
+
+[[package]]
 name = "walklab-autodiff"
 version = "0.0.1"
 
@@ -412,8 +421,10 @@ version = "0.0.1"
 name = "walklab-humanoid"
 version = "0.0.1"
 dependencies = [
+ "walklab-autodiff",
  "walklab-core",
  "walklab-physics",
+ "walklab-ppo",
 ]
 
 [[package]]

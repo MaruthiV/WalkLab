@@ -24,6 +24,10 @@ pub struct World {
     pub velocity_iterations: usize,
     pub position_iterations: usize,
     pub contact_cache: ContactCache,
+    /// When true, dynamic-dynamic contacts are skipped (only contacts with a
+    /// static body are generated). The 2D Walker2D's two legs share the
+    /// sagittal plane and must not self-collide.
+    pub disable_dynamic_collisions: bool,
 }
 
 impl World {
@@ -36,6 +40,7 @@ impl World {
             velocity_iterations: 8,
             position_iterations: 3,
             contact_cache: ContactCache::new(),
+            disable_dynamic_collisions: false,
         }
     }
 
@@ -91,6 +96,12 @@ impl World {
                 (j_raw, i_raw)
             };
             if joint_pairs.contains(&canonical) {
+                continue;
+            }
+            if self.disable_dynamic_collisions
+                && !self.bodies[i_raw as usize].is_static()
+                && !self.bodies[j_raw as usize].is_static()
+            {
                 continue;
             }
             let Some((a_id, b_id, raw)) = dispatch_narrow(&self.bodies, i_raw, j_raw) else {

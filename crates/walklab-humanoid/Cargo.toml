@@ -10,6 +10,8 @@ description = "Walker2D skeleton and environment hooks for WalkLab."
 [dependencies]
 walklab-core = { path = "../walklab-core" }
 walklab-physics = { path = "../walklab-physics" }
+walklab-ppo = { path = "../walklab-ppo" }
+walklab-autodiff = { path = "../walklab-autodiff" }
 
 [lints]
 workspace = true
