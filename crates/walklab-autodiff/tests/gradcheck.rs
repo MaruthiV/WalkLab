@@ -191,6 +191,56 @@ fn gradcheck_cross_entropy_with_logits() {
 }
 
 #[test]
+fn gradcheck_clamp_scalar() {
+    // Bias the input away from the clamp boundaries — derivative is non-smooth at min/max.
+    let mut rng = Rng::new(16);
+    let a = Tensor::from_data(
+        random_vec(&mut rng, 8, 0.0, 0.3)
+            .iter()
+            .map(|x| x.clamp(-0.5, 0.5))
+            .collect(),
+        &[8],
+    );
+    let err = gradcheck(|x| x[0].clamp_scalar(-1.0, 1.0).sum(), &[a]);
+    assert!(err < REL_TOL, "clamp_scalar gradcheck err = {err}");
+}
+
+#[test]
+fn gradcheck_minimum() {
+    // Two inputs with clearly distinguishable magnitudes per index so the
+    // tie-breaking branch (a == b) isn't hit.
+    let mut rng = Rng::new(17);
+    let raw_a = random_vec(&mut rng, 6, 0.0, 0.3);
+    let a = Tensor::from_data(raw_a.iter().map(|x| x - 1.0).collect(), &[6]);
+    let raw_b = random_vec(&mut rng, 6, 0.0, 0.3);
+    let b = Tensor::from_data(raw_b.iter().map(|x| x + 1.0).collect(), &[6]);
+    let err = gradcheck(|x| x[0].minimum(&x[1]).sum(), &[a, b]);
+    assert!(err < REL_TOL, "minimum gradcheck err = {err}");
+}
+
+#[test]
+fn gradcheck_gaussian_log_prob_diag() {
+    let mut rng = Rng::new(18);
+    let x = Tensor::from_data(random_vec(&mut rng, 6, 0.0, 1.0), &[3, 2]);
+    let mean = Tensor::from_data(random_vec(&mut rng, 6, 0.0, 1.0), &[3, 2]);
+    let log_std = Tensor::from_data(
+        random_vec(&mut rng, 2, 0.0, 0.3)
+            .iter()
+            .map(|x| x - 0.5)
+            .collect(),
+        &[2],
+    );
+    let err = gradcheck(
+        |x| x[0].gaussian_log_prob_diag(&x[1], &x[2]).sum(),
+        &[x, mean, log_std],
+    );
+    assert!(
+        err < REL_TOL,
+        "gaussian_log_prob_diag gradcheck err = {err}"
+    );
+}
+
+#[test]
 fn gradcheck_gaussian_log_prob() {
     let mut rng = Rng::new(13);
     let x = Tensor::from_data(random_vec(&mut rng, 4, 0.0, 1.0), &[4]);

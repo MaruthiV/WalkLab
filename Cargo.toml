@@ -6,10 +6,12 @@ members = [
     "crates/walklab-humanoid",
     "crates/walklab-nn",
     "crates/walklab-physics",
+    "crates/walklab-ppo",
     "examples/box_stack",
     "examples/falling_boxes",
     "examples/mnist",
     "examples/pendulum",
+    "examples/pendulum_ppo",
     "examples/ragdoll",
 ]
 

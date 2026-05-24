@@ -29,6 +29,24 @@ pub enum Op {
         logits: Tensor,
         labels: Tensor,
     },
+    /// `out[i] = min(max(x[i], min_val), max_val)`. Backward passes the
+    /// gradient through where the value is strictly inside the band.
+    ClampScalar {
+        input: Tensor,
+        min_val: f32,
+        max_val: f32,
+    },
+    /// Elementwise `min(a, b)`. Backward routes the upstream gradient to
+    /// whichever input was smaller at each index.
+    Minimum(Tensor, Tensor),
+    /// Diagonal-Gaussian log-prob with state-independent log_std.
+    /// `x`, `mean`: `[batch, act_dim]`; `log_std`: `[act_dim]`.
+    /// Output: `[batch]` (summed over act_dim).
+    GaussianLogProbDiag {
+        x: Tensor,
+        mean: Tensor,
+        log_std: Tensor,
+    },
 }
 
 impl Op {
@@ -39,8 +57,11 @@ impl Op {
             | Op::Mul(a, b)
             | Op::MatMul(a, b)
             | Op::Gather(a, b)
-            | Op::AddBias(a, b) => vec![a, b],
+            | Op::AddBias(a, b)
+            | Op::Minimum(a, b) => vec![a, b],
             Op::CrossEntropyWithLogits { logits, labels } => vec![logits, labels],
+            Op::ClampScalar { input, .. } => vec![input],
+            Op::GaussianLogProbDiag { x, mean, log_std } => vec![x, mean, log_std],
             Op::Neg(a)
             | Op::Sum(a)
             | Op::Mean(a)

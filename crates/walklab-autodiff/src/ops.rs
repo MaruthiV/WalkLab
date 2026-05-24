@@ -164,6 +164,84 @@ impl Tensor {
         )
     }
 
+    /// Elementwise clamp to a scalar `[min_val, max_val]` band.
+    pub fn clamp_scalar(&self, min_val: f32, max_val: f32) -> Tensor {
+        assert!(
+            min_val <= max_val,
+            "clamp_scalar: min_val {min_val} > max_val {max_val}"
+        );
+        let data: Vec<f32> = self
+            .data()
+            .iter()
+            .map(|x| x.clamp(min_val, max_val))
+            .collect();
+        Tensor::with_op(
+            data,
+            self.shape().to_vec(),
+            Op::ClampScalar {
+                input: self.clone(),
+                min_val,
+                max_val,
+            },
+        )
+    }
+
+    /// Elementwise `min(self, other)`. Same-shape required.
+    pub fn minimum(&self, other: &Tensor) -> Tensor {
+        assert_eq!(self.shape(), other.shape(), "minimum: shape mismatch");
+        let data: Vec<f32> = self
+            .data()
+            .iter()
+            .zip(other.data())
+            .map(|(a, b)| a.min(*b))
+            .collect();
+        Tensor::with_op(
+            data,
+            self.shape().to_vec(),
+            Op::Minimum(self.clone(), other.clone()),
+        )
+    }
+
+    /// Diagonal-Gaussian log-prob with state-independent log_std. `self` and
+    /// `mean` are `[batch, act_dim]`; `log_std` is `[act_dim]`. Returns one
+    /// log-prob per batch element, summed over the action dimension.
+    pub fn gaussian_log_prob_diag(&self, mean: &Tensor, log_std: &Tensor) -> Tensor {
+        let (batch, act_dim) = two_dim(self.shape(), "gaussian_log_prob_diag x");
+        assert_eq!(
+            mean.shape(),
+            self.shape(),
+            "gaussian_log_prob_diag: x/mean shape mismatch"
+        );
+        assert_eq!(
+            log_std.shape(),
+            &[act_dim],
+            "gaussian_log_prob_diag: log_std must be [{act_dim}]",
+        );
+        const HALF_LOG_2PI: f32 = 0.918_938_5;
+        let xd = self.data();
+        let md = mean.data();
+        let ls = log_std.data();
+        let mut out = vec![0.0f32; batch];
+        for b in 0..batch {
+            let mut s = 0.0f32;
+            for d in 0..act_dim {
+                let sigma = ls[d].exp();
+                let z = (xd[b * act_dim + d] - md[b * act_dim + d]) / sigma;
+                s += -HALF_LOG_2PI - ls[d] - 0.5 * z * z;
+            }
+            out[b] = s;
+        }
+        Tensor::with_op(
+            out,
+            vec![batch],
+            Op::GaussianLogProbDiag {
+                x: self.clone(),
+                mean: mean.clone(),
+                log_std: log_std.clone(),
+            },
+        )
+    }
+
     /// Diagonal Gaussian log-prob, elementwise:
     /// `log p(x | μ, σ) = -½·log(2π) − log_std − ½·((x − μ)/σ)²`, σ = exp(log_std).
     pub fn gaussian_log_prob(&self, mean: &Tensor, log_std: &Tensor) -> Tensor {

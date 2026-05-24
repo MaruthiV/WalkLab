@@ -248,6 +248,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pendulum_ppo"
+version = "0.0.1"
+dependencies = [
+ "walklab-autodiff",
+ "walklab-ppo",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.106"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -421,6 +429,14 @@ version = "0.0.1"
 dependencies = [
  "criterion",
  "walklab-core",
+]
+
+[[package]]
+name = "walklab-ppo"
+version = "0.0.1"
+dependencies = [
+ "walklab-autodiff",
+ "walklab-nn",
 ]
 
 [[package]]

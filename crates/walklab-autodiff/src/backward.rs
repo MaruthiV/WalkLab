@@ -206,6 +206,68 @@ fn op_backward(op: &Op, out: &Tensor, g: &Tensor) -> Vec<Tensor> {
                 Tensor::zeros_like(labels),
             ]
         }
+        Op::ClampScalar {
+            input,
+            min_val,
+            max_val,
+        } => {
+            let g_data: Vec<f32> = g
+                .data()
+                .iter()
+                .zip(input.data())
+                .map(|(gi, xi)| {
+                    if *xi > *min_val && *xi < *max_val {
+                        *gi
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            vec![Tensor::from_data(g_data, input.shape())]
+        }
+        Op::Minimum(a, b) => {
+            let mut ga = Vec::with_capacity(a.numel());
+            let mut gb = Vec::with_capacity(b.numel());
+            for ((av, bv), gv) in a.data().iter().zip(b.data()).zip(g.data()) {
+                if av <= bv {
+                    ga.push(*gv);
+                    gb.push(0.0);
+                } else {
+                    ga.push(0.0);
+                    gb.push(*gv);
+                }
+            }
+            vec![
+                Tensor::from_data(ga, a.shape()),
+                Tensor::from_data(gb, b.shape()),
+            ]
+        }
+        Op::GaussianLogProbDiag { x, mean, log_std } => {
+            let batch = x.shape()[0];
+            let act_dim = x.shape()[1];
+            let xd = x.data();
+            let md = mean.data();
+            let ls = log_std.data();
+            let gd = g.data();
+            let mut gx = vec![0.0f32; batch * act_dim];
+            let mut gm = vec![0.0f32; batch * act_dim];
+            let mut gls = vec![0.0f32; act_dim];
+            for b in 0..batch {
+                for d in 0..act_dim {
+                    let sigma = ls[d].exp();
+                    let z = (xd[b * act_dim + d] - md[b * act_dim + d]) / sigma;
+                    let gb = gd[b];
+                    gx[b * act_dim + d] = gb * (-z / sigma);
+                    gm[b * act_dim + d] = gb * (z / sigma);
+                    gls[d] += gb * (z * z - 1.0);
+                }
+            }
+            vec![
+                Tensor::from_data(gx, x.shape()),
+                Tensor::from_data(gm, mean.shape()),
+                Tensor::from_data(gls, log_std.shape()),
+            ]
+        }
         Op::GaussianLogProb { x, mean, log_std } => {
             let mut gx = Vec::with_capacity(x.numel());
             let mut gm = Vec::with_capacity(x.numel());
