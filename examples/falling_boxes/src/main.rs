@@ -1,5 +1,5 @@
 use walklab_core::Vec2;
-use walklab_physics::{Body, World};
+use walklab_physics::{Body, Shape, World};
 
 // Tiny LCG so the example stays dependency-free. The constants come from
 // Numerical Recipes; we only need varied initial conditions, not statistical
@@ -34,9 +34,12 @@ fn main() {
     let mut world = World::new(Vec2::new(0.0, -G));
     let mut rng = Lcg::new(0xDEAD_BEEF);
 
+    let shape = Shape::Box {
+        half_extents: Vec2::splat(0.5),
+    };
     for _ in 0..N_BODIES {
         let pos = Vec2::new(rng.range(-10.0, 10.0), rng.range(5.0, 15.0));
-        let mut body = Body::new_dynamic(1.0, 1.0, pos);
+        let mut body = Body::new_dynamic(1.0, 1.0, pos, shape);
         body.vel = Vec2::new(rng.range(-1.0, 1.0), rng.range(-1.0, 1.0));
         world.add_body(body);
     }

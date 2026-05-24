@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/walklab-core",
     "crates/walklab-physics",
+    "examples/box_stack",
     "examples/falling_boxes",
 ]
 
