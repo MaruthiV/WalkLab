@@ -27,3 +27,6 @@ dist/
 flamegraph.svg
 perf.data*
 *.profraw
+
+# Datasets fetched by examples (download script lives in examples/mnist/)
+/data/

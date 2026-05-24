@@ -1,11 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/walklab-autodiff",
     "crates/walklab-core",
     "crates/walklab-humanoid",
+    "crates/walklab-nn",
     "crates/walklab-physics",
     "examples/box_stack",
     "examples/falling_boxes",
+    "examples/mnist",
     "examples/pendulum",
     "examples/ragdoll",
 ]

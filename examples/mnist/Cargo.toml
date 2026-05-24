@@ -1,0 +1,16 @@
+[package]
+name = "mnist"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "M5 example: 2-layer MLP on MNIST, gate >95% test accuracy."
+
+[dependencies]
+walklab-autodiff = { path = "../../crates/walklab-autodiff" }
+walklab-nn = { path = "../../crates/walklab-nn" }
+
+[lints]
+workspace = true

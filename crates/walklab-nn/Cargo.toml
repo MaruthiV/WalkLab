@@ -1,0 +1,14 @@
+[package]
+name = "walklab-nn"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Tiny NN building blocks (Linear, MLP, Adam) on walklab-autodiff."
+
+[dependencies]
+walklab-autodiff = { path = "../walklab-autodiff" }
+
+[lints]
+workspace = true

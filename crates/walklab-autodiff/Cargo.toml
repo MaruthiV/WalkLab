@@ -1,0 +1,13 @@
+[package]
+name = "walklab-autodiff"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Minimal CPU autodiff for WalkLab (~10 ops, reverse mode)."
+
+[dependencies]
+
+[lints]
+workspace = true
